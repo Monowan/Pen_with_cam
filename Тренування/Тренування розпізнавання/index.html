@@ -744,7 +744,15 @@ function scriptToSegments(script) {
   return { segs, total: t };
 }
 
+// Таймлайн малюється ОДИН раз: раніше він створював ~25 елементів перед
+// кожним відтворенням, і ці нові елементи (з transition) давали кадри
+// під час паузи — саме через них UI «підвисав» і з'їдав клік.
+let tlCache = '';
 function drawTimeline(segs, total) {
+  const key = total + '|' + segs.map(s => s.t + ',' + s.ms + ',' + (s.color || '')).join(';');
+  $('tlTotal').textContent = (total / 1000).toFixed(1) + ' с';
+  if (key === tlCache) return;
+  tlCache = key;
   const tl = $('timeline');
   tl.querySelectorAll('.tl-bar').forEach(e => e.remove());
   for (const s of segs) {
@@ -756,7 +764,6 @@ function drawTimeline(segs, total) {
     if (!s.color) d.style.background = 'transparent';
     tl.appendChild(d);
   }
-  $('tlTotal').textContent = (total / 1000).toFixed(1) + ' с';
 }
 
 function ledOn(color) {
@@ -775,9 +782,8 @@ function hexA(hex, a) {
   return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')';
 }
 
-/** Чи пауза заданої довжини — це МЕЖА МІЖ ЧИСЛАМИ (0.6–1.6 с), а не
- *  звичайна межа цифр (250 мс) чи пауза біля десяткової крапки (500).
- *  Саме на цих межах тренування зупиняється й чекає на кнопку. */
+/* isNumberBoundary оголошено нижче — одна функція на весь файл. */
+
 /** Тривалість одного блоку (числа) — від початку до першої межі між числами. */
 function blockEnd(segs, start, total) {
   for (let i = start; i < segs.length; i++) {
@@ -789,10 +795,56 @@ function blockEnd(segs, start, total) {
 /** Чи пауза такої довжини — МЕЖА МІЖ ЧИСЛАМИ (0.6–1.6 с), а не звичайна
  *  межа цифр (250 мс) і не пауза біля десяткової крапки (500 мс).
  *  Саме на цих межах тренування зупиняється й чекає на кнопку. */
-function isNumberBoundary(s) {
-  return !!s.isPause && s.ms >= 550 && s.ms < 1700;
-}
+/** Тіло скрипта та межі між числами (дзеркалить структуру led_script_for:
+ *  кілька чисел завжди розділені MULTI_BETWEEN/PAIR_GAP, а всередині числа
+ *  бувають паузи 250/600/1000, зокрема 1000 перед десятковою крапкою).
+ *  Тому межа = пауза, після якої ПОЧИНАЄТЬСЯ наступна цифра, і загальна
+ *  кількість меж = (число груп − 1). Друга ознака — пауза-«хвіст» на кінці
+ *  числа: роздільник завжди стоїть ОДРАЗУ після цифри сплеску, а не після
+ *  крапки чи паузи. */
+function analyzeBody(segs) {
+  let bodyStart = 0;
+  while (bodyStart < segs.length && !segs[bodyStart].color) bodyStart++;
+  let bodyEnd = segs.length - 1;
+  while (bodyEnd > bodyStart && !segs[bodyEnd].color) bodyEnd--;
+  while (bodyEnd > bodyStart && segs[bodyEnd].isPause) bodyEnd--;
 
+  // Групи цифр = цифри, між якими пауза < 900. Пауза 1000 — це роздільник
+  // між числами (в тренуванні й у сервері однакова), 600 — усередині числа.
+  const SPLIT_MS = 900;
+  const groups = [];
+  let g = null;
+  for (let i = bodyStart; i <= bodyEnd; i++) {
+    const s = segs[i];
+    if (!s) continue;
+    if (s.color) {
+      const prev = g ? g.end : -1;
+      let joined = false;
+      if (prev >= 0) {
+        let gapMs = 0;
+        for (let j = prev + 1; j < i; j++) if (segs[j].isPause) gapMs += segs[j].ms;
+        joined = gapMs < SPLIT_MS;
+      }
+      if (!joined) { g = { start: i, end: i }; groups.push(g); }
+      else g.end = i;
+      continue;
+    }
+  }
+  if (groups.length < 2) return { bodyStart, bodyEnd, bounds: [] };
+  const bounds = [];
+  for (let k = 1; k < groups.length; k++) {
+    // Роздільник: найдовша пауза між останньою цифрою попередньої групи
+    // та першою цифрою наступної. Крапка в цьому проміжку бути не може
+    // (крапка з'являється лише всередині числа перед наступною цифрою).
+    let best = -1, bestMs = 0;
+    for (let j = groups[k - 1].end + 1; j < groups[k].start; j++) {
+      const s = segs[j];
+      if (s && s.isPause && s.ms > bestMs) { best = j; bestMs = s.ms; }
+    }
+    if (best >= 0) bounds.push(best);
+  }
+  return { bodyStart, bodyEnd, bounds };
+}
 
 async function playScript(script) {
   // Токен видаємо ПІСЛЯ stopPlaying(): інакше stopPlaying() збільшує його
@@ -810,47 +862,16 @@ async function playScript(script) {
   $('playBtn').textContent = '● Сигнал…';
   nextBtn.style.display = 'none';
 
-  // Тіло (цифри без рамки): від першого кольорового кроку до паузи перед
-  // хвостом. Довга пауза на САМОМУ КІНЦІ тіла — це відступ рамки, а не межа.
-  let bodyStart = 0;
-  while (bodyStart < segs.length && !segs[bodyStart].color) bodyStart++;
-  let bodyEnd = segs.length - 1;
-  while (bodyEnd > 0 && !segs[bodyEnd].color) bodyEnd--;
-  while (bodyEnd > bodyStart && segs[bodyEnd].isPause) bodyEnd--;
-  // Межа між числами — пауза >= 550 мс усередині тіла (не остання).
-  const bounds = [];
-  for (let i = bodyStart; i < bodyEnd; i++) if (isNumberBoundary(segs[i])) bounds.push(i);
+  const { bounds } = analyzeBody(segs);
+  // Стан безпеки: на межі кнопку НЕ показуємо, поки не дочекалися реальної
+  // паузи. Без цього кнопка ловилась раніше часу (клік приходив, коли
+  // спалах ще горить) — і була ненатискуваною через animate().
+  let atBound = false;
 
   for (let i = 0; i < segs.length; i++) {
     if (my !== token) break;
     const s = segs[i];
-    if (bounds.indexOf(i) >= 0) {
-      // Тут і так темно: це пауза між числами. Спершу чекаємо РЕАЛЬНУ паузу
-      // (щоб ритм збігався з LED-скриптом), а далі — скільки завгодно довго
-      // на натискання кнопки.
-      if (my !== token) break;
-      ledOff();
-      const pauseEnd = s.t + s.ms - (performance.now() - t0);
-      if (pauseEnd > 1) await sleep(pauseEnd);
-      if (my !== token) break;
-      $('playBtn').textContent = '● Чекаю…';
-      nextBtn.style.display = '';
-      nextBtn.textContent = '▶ Наступне число';
-      const go = await waitForNext(my);
-      if (my !== token) break;
-      nextBtn.style.display = 'none';
-      $('playBtn').textContent = '● Сигнал…';
-      const nxt = segs[i + 1];
-      if (!nxt) continue;
-      // Після натискання — коротка пауза 250 мс, як між цифрами.
-      if (go) await sleep(250);
-      if (my !== token) break;
-      if (nxt.color) ledOn(nxt.color); else ledOff();
-      const nEnd = nxt.t + nxt.ms - (performance.now() - t0);
-      if (nEnd > 1) await sleep(nEnd);
-      i++;   // цей крок уже показали
-      continue;
-    }
+    if (bounds.indexOf(i) >= 0) atBound = true;
     const wait = s.t - (performance.now() - t0);
     if (wait > 1) await sleep(wait);
     if (my !== token) break;
@@ -859,9 +880,26 @@ async function playScript(script) {
       const p = (s.t + s.ms) / total * 100;
       head.style.left = Math.min(100, p) + '%';
     }
+    // Паузу чекаємо ЗАВЖДИ (ритм не збивається), але кнопку показуємо
+    // лише після неї — тоді діод справді погашений і пауза вже минула.
     const end = s.t + s.ms;
     const w2 = end - (performance.now() - t0);
     if (w2 > 1) await sleep(w2);
+    if (my !== token) break;
+    if (!atBound) continue;
+    atBound = false;
+    // Межа між числами: тут уже темно і пауза минула — можна натискати.
+    // Показ кнопки й очікування — в одному синхронному місці: обробник
+    // встигає прив'язатись до того, як кнопка стане видимою.
+    const go = await pauseForUser(my, nextBtn);
+    if (my !== token) break;
+    $('playBtn').textContent = '● Сигнал…';
+    if (go) {
+      // Реакція на клік — як пауза між цифрами (250 мс), щоб ритм
+      // рукости не «перескакував» і перша цифра встигала показатись.
+      await sleep(250);
+      if (my !== token) break;
+    }
   }
   if (my === token) {
     // Хвіст — це ON:120, прошивка гасить діод одразу після delay(120).
@@ -878,14 +916,33 @@ async function playScript(script) {
 }
 
 let resumeStop = null;   // розбудити очікування кнопки при скасуванні
+let nextClickAt = 0;     // момент останнього натискання «Наступне число»
 
-/** Чекає натискання «Наступне число». true — якщо натиснуто,
- *  false — якщо відтворення скасували (тоді паузу вже «прочекали»). */
-function waitForNext(my) {
+/** Показує кнопку «Наступне число» і чекає натискання. Обробник ставиться
+ *  ДО показу кнопки (кнопка видима лише з прив'язаним кліком). true — якщо
+ *  натиснуто; false — якщо відтворення скасували. Друге натискання того ж
+ *  кліку ігнорується: сигнал береться один раз. */
+function pauseForUser(my, btn) {
   return new Promise(resolve => {
-    const done = ok => { resumeStop = null; resolve(ok); };
-    resumeStop = () => done(false);   // stopPlaying() теж розбудить
-    $('nextBtn').onclick = () => done(true);
+    let settled = false;
+    const done = ok => {
+      if (settled) return;
+      settled = true;
+      resumeStop = null;
+      nextClickAt = 0;
+      btn.onclick = null;
+      btn.style.display = 'none';
+      resolve(ok);
+    };
+    resumeStop = () => done(false);            // stopPlaying() теж розбудить
+    btn.onclick = () => { nextClickAt = performance.now(); done(true); };
+    btn.textContent = '▶ Наступне число';
+    btn.style.display = '';
+    // Текст и видимість змінюються в ОДНОМУ кадрі: інакше розкладка кнопки
+    // (147×34) розтягує рядок під нею і зсуває її на ~16 мс — саме тоді
+    // клік пролітав повз кнопку.
+    void btn.offsetWidth;
+    $('playBtn').textContent = '● Чекаю…';
   });
 }
 
