@@ -1,0 +1,968 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Тренування розпізнавання сигналізації</title>
+<style>
+:root{
+  --bg:#0f1115; --panel:#171a21; --panel2:#1f232c; --line:#2a2f3a;
+  --text:#e8eaed; --muted:#8b93a3; --accent:#3d7eff;
+  --ok:#35c759; --bad:#ff453a; --warn:#ffb020;
+  --led-off:#23272f;
+}
+*{box-sizing:border-box}
+body{
+  margin:0; padding:16px; background:var(--bg); color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+  font-size:14px; -webkit-font-smoothing:antialiased;
+  display:flex; justify-content:center;
+}
+.wrap{width:100%; max-width:720px}
+h1{font-size:17px; font-weight:600; margin:0 0 3px}
+.sub{color:var(--muted); font-size:12px; margin-bottom:16px}
+
+/* ---------- режими ---------- */
+.modes{display:grid; grid-template-columns:repeat(2,1fr); gap:8px; margin-bottom:14px}
+.mode{
+  background:var(--panel); border:1px solid var(--line); border-radius:8px;
+  padding:10px 12px; cursor:pointer; transition:.15s; user-select:none;
+}
+.mode:hover{border-color:#3b4250}
+.mode.active{border-color:var(--accent); background:#1b2537; box-shadow:0 0 0 1px rgba(61,126,255,.45)}
+.mode b{display:block; font-size:13px; margin-bottom:2px}
+.mode.active b{color:#8fb6ff}
+.mode small{color:var(--muted); font-size:11px; line-height:1.35; display:block}
+
+/* ---------- світлодіод ---------- */
+.stage{
+  background:var(--panel); border:1px solid var(--line); border-radius:12px;
+  padding:26px 16px; margin-bottom:12px;
+  display:flex; flex-direction:column; align-items:center; gap:14px;
+}
+.led-box{
+  width:112px; height:112px; border-radius:50%;
+  background:radial-gradient(circle at 38% 32%, #2c313a, #14171d 70%);
+  border:1px solid #2e333d;
+  display:flex; align-items:center; justify-content:center;
+  box-shadow:inset 0 4px 18px rgba(0,0,0,.75);
+  transition:background .05s linear, box-shadow .05s linear;
+}
+.led{
+  width:64px; height:64px; border-radius:50%;
+  background:var(--led-off);
+  /* БЕЗ transition: прошивка гасить і запалює діод миттєво (set_brightness),
+     а будь-який fade на 120-мілісекундних спалахах з'їдає помітну частину
+     часу — око бачить «довше горіло», ніж насправді. Модель має бути чесною. */
+  transition:none;
+}
+.led.on{transform:scale(1.02)}
+.timeline{
+  width:100%; height:34px; background:var(--panel2); border-radius:6px;
+  position:relative; overflow:hidden; border:1px solid var(--line);
+}
+.tl-bar{position:absolute; top:0; bottom:0; opacity:.9}
+.tl-head{position:absolute; top:0; bottom:0; width:2px; background:#fff; opacity:.85}
+.tl-scale{display:flex; justify-content:space-between; font-size:10px; color:var(--muted); margin-top:3px}
+.tl-toggle{display:inline-flex; align-items:center; gap:7px; font-size:11.5px; color:#a8b0c0; cursor:pointer; margin-bottom:6px; user-select:none}
+.tl-toggle input{width:14px; height:14px; accent-color:var(--accent); cursor:pointer; margin:0}
+.tl-toggle:hover{color:#d5dae4}
+#tlWrap.hidden{display:none}
+.play-row{display:flex; gap:8px; flex-wrap:wrap; justify-content:center}
+.btn{
+  background:var(--accent); color:#fff; border:none; border-radius:7px;
+  padding:9px 18px; font-size:13px; font-weight:500; cursor:pointer; transition:.15s;
+}
+.btn:hover:not(:disabled){filter:brightness(1.12)}
+.btn:disabled{opacity:.4; cursor:default}
+.btn.ghost{background:transparent; border:1px solid var(--line); color:var(--text)}
+.btn.ghost:hover:not(:disabled){border-color:#3b4250; background:var(--panel2)}
+.btn.small{padding:6px 12px; font-size:12px}
+
+/* ---------- відповідь ---------- */
+.answer-box{
+  background:var(--panel); border:1px solid var(--line); border-radius:12px;
+  padding:14px; margin-bottom:12px;
+}
+.answer-box.hidden{display:none}
+.lbl{font-size:12px; color:var(--muted); margin-bottom:7px}
+.input-row{display:flex; gap:8px}
+input[type=text]{
+  flex:1; background:var(--panel2); border:1px solid var(--line); color:var(--text);
+  border-radius:7px; padding:10px 12px; font-size:15px; font-family:inherit;
+  min-width:0;
+}
+input[type=text]:focus{outline:none; border-color:var(--accent)}
+input[type=text].ok{border-color:var(--ok); background:#12251a}
+input[type=text].bad{border-color:var(--bad); background:#2a1414}
+.hint{font-size:11.5px; color:#a8b0c0; margin-top:7px; line-height:1.55}
+.hint b{color:#d5dae4}
+.result{
+  margin-top:10px; padding:9px 12px; border-radius:7px; font-size:13px;
+  display:none; line-height:1.5;
+}
+.result.show{display:block}
+.result.ok{background:#12251a; border:1px solid #1e4a32; color:#9ae6b4}
+.result.bad{background:#2a1414; border:1px solid #4a2020; color:#fca5a5}
+.result .correct{font-weight:700; color:#fff; font-family:ui-monospace,monospace}
+
+/* ---------- статистика ---------- */
+.stats{display:flex; gap:8px; flex-wrap:wrap; font-size:12px; color:var(--muted)}
+.stats b{color:var(--text)}
+
+/* ---------- довідка ---------- */
+details{background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-top:12px}
+summary{cursor:pointer; font-size:13px; font-weight:500; list-style:none}
+summary::-webkit-details-marker{display:none}
+summary:before{content:'▸ '; color:var(--muted)}
+details[open] summary:before{content:'▾ '}
+.legend{margin-top:10px; font-size:12px; line-height:1.7; color:var(--muted)}
+.legend b{color:var(--text)}
+.legend code{background:var(--panel2); padding:1px 5px; border-radius:3px; font-size:11px; color:#cdd4e0}
+.legend table{width:100%; border-collapse:collapse; margin-top:8px; font-size:11.5px}
+.legend td{padding:3px 6px 3px 0; vertical-align:top}
+.legend td:first-child{white-space:nowrap; color:var(--text)}
+@media (max-width:520px){ .modes{grid-template-columns:1fr} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Тренування розпізнавання</h1>
+  <div class="sub">Система блимає сигналом — ви вписуєте, що вона показала.</div>
+
+  <div class="modes" id="modes"></div>
+
+  <div class="stage">
+    <div class="led-box"><div class="led" id="led"></div></div>
+    <div style="width:100%">
+      <label class="tl-toggle"><input type="checkbox" id="tlHide"><span>Сховати таймлайн</span></label>
+      <div id="tlWrap">
+        <div class="timeline" id="timeline"><div class="tl-head" id="tlHead" style="left:0"></div></div>
+        <div class="tl-scale"><span>0</span><span style="color:#7b8496">зелений — цифри · червоний — десяткова крапка · порожньо — пауза</span><span id="tlTotal">—</span></div>
+      </div>
+    </div>
+    <div class="play-row">
+      <button class="btn" id="playBtn" type="button">▶ Показати сигнал</button>
+      <button class="btn ghost small" id="replayBtn" type="button">↻ Ще раз</button>
+      <button class="btn ghost small" id="skipBtn" type="button">→ Нове завдання</button>
+    </div>
+  </div>
+
+  <div class="answer-box" id="answerBox">
+    <div class="lbl" id="answerLabel">Що показала система?</div>
+    <div class="input-row">
+      <input type="text" id="answerInput" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button class="btn" id="checkBtn" type="button">Перевірити</button>
+    </div>
+    <div class="hint" id="answerHint"></div>
+    <div class="result" id="result"></div>
+  </div>
+
+  <div class="stats" id="stats"></div>
+
+  <details>
+    <summary>Довідка: як читати сигнали</summary>
+    <div class="legend" id="legend"></div>
+  </details>
+</div>
+
+<script>
+'use strict';
+
+/* =========================================================================
+   ПРОФІЛЬ СИГНАЛІЗАЦІЇ
+   Значення нижче знято з актуального server.py / INTERFACE.md —
+   це ТІ САМІ скрипти, які сервер віддає ручці.
+   ========================================================================= */
+const PROFILE = {
+  colors: { G: '#35c759', C: '#5ac8fa', R: '#ff3b30', B: '#0a84ff', W: 'transparent' },
+  // еталонні скрипти (згенеровані server.py; звірені тестом)
+  templates:  { '3': 'LED:G:SP:340:250:3' },
+  examples: [
+    { answer: '3',              label: 'одна відповідь' },
+    { answer: '1 4 5',          label: 'кілька правильних' },
+    { answer: '1-3 2-1 3-5 4-2', label: 'відповідність' },
+    { answer: '25.5',           label: 'числова' },
+    { answer: '4 3 1 2',        label: 'впорядкування' },
+    { answer: '[ОДНА] 3',       label: 'не підтверджена' }
+  ],
+  // константи, ідентичні server.py
+  K: {
+    DIGIT_MS: 340, DIGIT_GAP: 250, GROUP_GAP: 600, DECIMAL_GAP: 1000,
+    PAIR_GAP: 1600, MULTI_BETWEEN: 1000, HEAD_MS: 120, HEAD_GAP: 160,
+    SESSION: 450, LONG: 900,
+    // десяткова крапка = ОДИН короткий ЧЕРВОНИЙ спалах (не пауза!)
+    DOT_COLOR: 'R', DOT_ON: 300, DOT_GAP: 500
+  }
+};
+
+/* =========================================================================
+   ГЕНЕРАТОР СКРИПТІВ — 1:1 з server.py (led_script_for і помічники)
+
+   Це НЕ «схожий» генератор: логіка перенесена дослівно, тож програма
+   блимає рівно так, як блимав би реальний пристрій. Звірено тестом
+   проти 11 еталонних скриптів з server.py.
+   ========================================================================= */
+const K = PROFILE.K;
+
+const gap = ms => 'LED:W:ON:' + Math.max(ms, 1);
+
+function digitPart(d, color) {
+  if (!(d > 0)) return gap(K.GROUP_GAP * 2);       // 0 = мовчазна такта
+  let s = 'LED:G:SP:' + K.DIGIT_MS + ':' + K.DIGIT_GAP + ':' + d;
+  return color === 'G' ? s : s.replace('LED:G:', 'LED:' + color + ':');
+}
+
+function seqParts(nums, color, gapMs) {
+  const g = gapMs == null ? K.GROUP_GAP : gapMs;
+  const parts = [];
+  let first = true;                       // межа ставиться лише МІЖ цифрами
+  for (const v of nums) {
+    for (const ch of String(Math.abs(parseInt(v, 10))).split('')) {
+      if (!first) parts.push(gap(g));
+      parts.push(digitPart(parseInt(ch, 10), color));
+      first = false;
+    }
+  }
+  return parts;
+}
+
+function numberParts(text, color) {
+  const parts = [];
+  let prevGap = false, started = false;
+  for (const ch of String(text)) {
+    if (ch === '.') {
+      if (started) {
+        // пауза → червоний → пауза: колір, а не довжина, каже «ось дріб»
+        parts.push(gap(K.DIGIT_GAP), dotMarker(), gap(K.DOT_GAP));
+        prevGap = true;
+      }
+      continue;
+    }
+    if (!/[0-9]/.test(ch)) continue;
+    const d = parseInt(ch, 10);
+    if (d === 0) {
+      if (started && !prevGap) parts.push(gap(K.GROUP_GAP));
+      parts.push(gap(K.GROUP_GAP * 2));
+      prevGap = true; started = true; continue;
+    }
+    if (started && !prevGap) parts.push(gap(K.GROUP_GAP));
+    parts.push(digitPart(d, color));
+    prevGap = false; started = true;
+  }
+  return parts;
+}
+
+/** Роздільник десяткової крапки — один короткий червоний спалах.
+ *  Не перефарбовується разом із рештою скрипта: лишається червоним
+ *  навіть тоді, коли відповідь блакитна (не підтверджена). */
+function dotMarker() { return 'LED:' + K.DOT_COLOR + ':ON:' + K.DOT_ON; }
+
+function pairParts(pairs, color, soft) {
+  // soft = режим нестачі місця (довга відповідність не влізає в 12 кроків).
+  // Тоді між парами 1500 мс зливається з паузою перед другою цифрою в ОДИН
+  // крок: «зупинка 1500 + цифра» однозначно читається як «нова пара».
+  // Між цифрами всередині пари — 650 мс (теж один крок, бо пауза_перед +
+  // цифра = 2 кроки, а їх і без того багато).
+  const parts = [];
+  pairs.forEach((pr, i) => {
+    if (i) parts.push(gap(soft ? 1500 : K.PAIR_GAP));
+    if (soft) {
+      parts.push(digitPart(parseInt(pr[0], 10), color));
+      parts.push(gap(650));
+      parts.push(digitPart(parseInt(pr[1], 10), color));
+      return;
+    }
+    parts.push(...seqParts([pr[0], pr[1]], color));
+  });
+  return parts;
+}
+
+function isNumber(t) {
+  const n = parseFloat(String(t).replace(',', '.'));
+  return !isNaN(n) && isFinite(n);
+}
+
+function buildParts(kind, data, color, soft) {
+  if (kind === 'seq' || kind === 'set') {
+    const toks = Array.from(data).map(String);
+    if (toks.some(t => !/^\d+$/.test(t) && isNumber(t))) {
+      const parts = [];
+      toks.forEach((t, i) => { if (i) parts.push(gap(K.GROUP_GAP)); parts.push(...numberParts(t, color)); });
+      return parts;
+    }
+    const multi = toks.length > 1;
+    return seqParts(toks.filter(t => /^\d+$/.test(t)), color, multi ? K.MULTI_BETWEEN : null);
+  }
+  if (kind === 'pairs') return pairParts(Array.from(data).map(p => [p[0], p[1]]), color, soft);
+  if (kind === 'num') return numberParts(String(data), color);
+  return [];
+}
+
+/* ---- розбір відповіді: точно як answer_key() ---- */
+const UK = 'АБВГДЕЄЖИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ';
+const LAT = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+
+function letterToNum(tok) {
+  const t = String(tok || '').trim().toUpperCase();
+  if (!t) return null;
+  if (/^\d+$/.test(t)) return t;
+  if (t.length === 1 && UK.includes(t)) return String(UK.indexOf(t) + 1);
+  if (t.length === 1 && LAT.includes(t)) return String(LAT.indexOf(t) + 1);
+  return null;
+}
+
+function answerKey(text) {
+  let t = String(text || '').trim();
+  if (t.startsWith('!FAIL')) return ['fail', t];
+  if (t.startsWith('[ОДНА] ')) t = t.slice(7).trim();
+  else if (t.startsWith('[ОДНА]')) t = t.slice(6).trim();
+
+  const rawParts = t.replace(/,/g, ' ').replace(/;/g, ' ').split(/\s+/).filter(Boolean);
+
+  // пари «1-3» / «1-А»
+  let allPairs = true; const pairs = [];
+  for (const part of rawParts) {
+    // Останній токен може бути обірваний («4-2» → «4-»): server.py у такому
+    // разі не визнає пари й веде обробку далі звичайним шляхом. Тому тут теж
+    // не вигадуємо пару, а зберігаємо токен як є.
+    if (!part.includes('-')) { allPairs = false; break; }
+    const idx = part.indexOf('-');
+    const left = part.slice(0, idx).trim();
+    const right = part.slice(idx + 1).trim();
+    if (!right) { allPairs = false; break; }
+    const rightNum = letterToNum(right);
+    if (!/^\d+$/.test(left) || !rightNum) { allPairs = false; break; }
+    pairs.push([left, rightNum]);
+  }
+  if (allPairs && pairs.length) {
+    pairs.sort((a, b) => (a[0].length - b[0].length) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    return ['pairs', pairs];
+  }
+
+  // числова
+  const one = t.replace(/,/g, '.').trim();
+  if (one && !one.includes(' ') && !one.startsWith('-')) {
+    const f = parseFloat(one);
+    if (!isNaN(f) && isFinite(f)) return ['num', f === Math.trunc(f) ? String(Math.trunc(f)) : one];
+  }
+
+  // Голий ряд літер «А Г А В» — це ОДНОЗНАЧНО відповідність: учень перелічує
+  // варіанти для рядків 1, 2, 3, 4 саме так, як у зразку сайту. Переводимо в
+  // номери В ПОРЯДКУ (порядок тут і є відповідь; без цього вони потрапляли
+  // в 'set' і сортувались, через що правильна відповідь не зараховувалась).
+  const letterOnly = t.replace(/[,;]/g, ' ').split(/\s+/).filter(Boolean);
+  if (letterOnly.length > 1 && letterOnly.every(x => x.length === 1 && !/^\d$/.test(x) && letterToNum(x))) {
+    return ['seq', letterOnly.map(x => String(letterToNum(x)))];
+  }
+
+  const rawTokens = t.replace(/-/g, ' ').replace(/,/g, ' ').split(/\s+/).filter(Boolean);
+
+  // впорядкування / множинна
+  if (rawTokens.length > 1 && rawTokens.every(x => x.length === 1 && /^\d$/.test(x)))
+    return ['seq', rawTokens.slice()];
+
+  if (rawTokens.length === 1 && /^\d+$/.test(rawTokens[0]) && rawTokens[0].length > 1 && !rawTokens[0].includes('.')) {
+    const digits = rawTokens[0].split('');
+    if (digits.length >= 2 && digits.length <= 4 && new Set(digits).size === digits.length)
+      return ['seq', digits];
+  }
+
+  if (!rawTokens.length) return ['empty'];
+  const norm = rawTokens.map(x => {
+    const f = parseFloat(x.replace(',', '.'));
+    return isNaN(f) ? x : (f === Math.trunc(f) ? String(Math.trunc(f)) : String(f));
+  });
+  norm.sort((a, b) => (a.length - b.length) || (a < b ? -1 : a > b ? 1 : 0));
+  return ['set', norm];
+}
+
+function canonical(text) {
+  const k = answerKey(text);
+  if (k[0] === 'fail') return text;
+  if (k[0] === 'pairs') return k[1].map(p => p[0] + '-' + p[1]).join(' ');
+  if (k[0] === 'set' || k[0] === 'seq') return k[1].join(' ');
+  if (k[0] === 'num') return k[1];
+  return text;
+}
+
+/* ---- збирання кроків: _join + _fit ---- */
+function joinParts(parts) {
+  const out = [];
+  for (let p of parts) {
+    p = String(p || '').replace(/^;+|;+$/g, '');
+    if (!p) continue;
+    if (!out.length) { out.push(p); continue; }
+    const prevPause = out[out.length - 1].startsWith('LED:W:ON:');
+    const curPause = p.startsWith('LED:W:ON:');
+    if (prevPause && curPause) {
+      const total = msOf(out[out.length - 1]) + msOf(p);
+      out[out.length - 1] = 'LED:W:ON:' + Math.min(total, 30000);
+    } else out.push(p);
+  }
+  return out;
+}
+const msOf = s => parseInt(s.split(':')[3], 10);
+
+/** Чи межує пауза з червоним роздільником крапки (дзеркало _near_dot):
+ *  таку паузу зливати не можна — інакше червоне злипається з цифрою. */
+function nearDot(steps, i) {
+  const dot = 'LED:' + K.DOT_COLOR + ':ON:';
+  return (i > 0 && steps[i - 1].startsWith(dot)) || (i + 1 < steps.length && steps[i + 1].startsWith(dot));
+}
+
+function assemble(parts, limit /* = бюджет УСІХ кроків, включно з шапкою й хвостом */) {
+  const steps = [];
+  parts.forEach(part => String(part || '').replace(/^;+|;+$/g, '').split(';').forEach(x => { if (x) steps.push(x); }));
+  // Шапки й хвоста більше немає: весь ліміт LED_MAX_STEPS = 12 іде на тіло
+  // відповіді (дзеркало _fit у server.py).
+  const lim = limit;            // шапки й хвоста нема — весь ліміт на тіло
+  while (steps.length > lim) {
+    // Пріоритет 1: спалах між ДВОМА паузами — його можна прибрати, склеївши
+    // паузи. Саме цей випадок ламає довгі пари (1-3 2-1 3-5 4-2 = 17 кроків):
+    // якщо спершу зливати 450+450, смисл межі 1600 («нова пара») втрачається.
+    let best = null;
+    for (let i = 1; i < steps.length - 1; i++) {
+      if (steps[i].startsWith('LED:W:ON:')) continue;
+      if (!steps[i - 1].startsWith('LED:W:ON:') || !steps[i + 1].startsWith('LED:W:ON:')) continue;
+      if (nearDot(steps, i)) continue;
+      const key = [msOf(steps[i]), i];
+      if (!best || key[0] < best[0][0] || (key[0] === best[0][0] && key[1] < best[0][1])) best = [key, i, -1];
+    }
+    // Пріоритет 2: злити найкоротшу паузу з ЛІВОЮ сусідньою паузою
+    if (!best) {
+      for (let i = 0; i < steps.length; i++) {
+        if (!steps[i].startsWith('LED:W:ON:')) continue;
+        if (nearDot(steps, i)) continue;   // пауза біля червоного не зникає
+        const cand = i - 1;
+        if (cand < 0 || !steps[cand].startsWith('LED:W:ON:')) continue;
+        const key = [msOf(steps[i]), i];
+        if (!best || key[0] < best[0][0] || (key[0] === best[0][0] && key[1] < best[0][1])) best = [key, i, cand];
+      }
+    }
+    if (!best) {
+      // Пріоритет 3 (останній): паузи з ОБОХ боків червоного зливаються в
+      // одну — «тиша → червоне» лишається читабельним, бо крапку задає
+      // САМ КОЛІР, а не довжина паузи. Робимо це лише тут, коли всі
+      // звичайні паузи вже не годяться.
+      for (let k = 1; k < steps.length - 1; k++) {
+        if (!steps[k - 1].startsWith('LED:W:ON:') || !steps[k + 1].startsWith('LED:W:ON:')) continue;
+        if (!steps[k].startsWith('LED:' + K.DOT_COLOR + ':ON:')) continue;
+        steps.splice(k - 1, 3, steps[k]);
+        best = [null, k, -1];
+        break;
+      }
+      if (!best) break;
+      continue;
+    }
+    const [, i, j] = best;
+    if (j < 0) {
+      const a = msOf(steps[i - 1]), b = msOf(steps[i + 1]);
+      steps.splice(i - 1, 3, 'LED:W:ON:' + Math.min(a + b, 30000));
+      continue;
+    }
+    const a = msOf(steps[i]), b = msOf(steps[j]);
+    const lo = Math.min(i, j);
+    steps.splice(lo, 2, 'LED:W:ON:' + Math.min(a + b, 30000));
+  }
+  return steps;
+}
+
+// Шапка й хвіст ВИМКНЕНІ (дзеркало _head/_tail у server.py): сині спалахи
+// перед відповіддю плутались із цифрами. Функції лишені, щоб вмикання
+// назад було в одному місці.
+const head = () => '';
+const tail = () => '';
+
+function multiScript(nums, color) {
+  const list = nums.filter(n => /^\d+$/.test(String(n))).slice(0, 5);
+  if (!list.length) return '';
+  const parts = [];
+  list.forEach((n, i) => {
+    if (i) parts.push(gap(K.MULTI_BETWEEN));
+    parts.push(...seqParts([n], color));
+  });
+  return parts.join(';');
+}
+
+/** Відповідність → порядок варіантів для лівої колонки (дзеркало
+ *  _matching_to_order). Рядки 1–4 перетягують варіанти А–Д, тож
+ *  відповідь — це «який варіант у рядку 1, потім у рядку 2...»:
+ *  «1-А 2-Г 3-А 4-В» → [1, 4, 1, 3]. Порядок тут ВАЖЛИВИЙ. */
+function matchingToOrder(pairs) {
+  if (!pairs || !pairs.length) return null;
+  const rows = pairs.map(p => parseInt(p[0], 10));
+  for (let i = 0; i < rows.length; i++) if (rows[i] !== i + 1) return null;
+  const order = pairs.map(p => String(p[1]));
+  return order.every(b => /^\d+$/.test(b)) ? order : null;
+}
+
+/** Головна функція: відповідь → LED-скрипт. Дзеркало led_script_for(). */
+function ledScriptFor(answer, confirmed) {
+  confirmed = confirmed !== false;
+  if (String(answer).startsWith('!FAIL')) {
+    if (String(answer).includes('розходяться')) return 'LED:R:SP:' + K.DIGIT_MS + ':' + K.DIGIT_GAP + ':3';
+    return 'LED:R:ON:' + K.LONG;
+  }
+  const color = confirmed ? 'G' : 'C';
+  const key = answerKey(answer);
+  const kind = key[0], data = key[1];
+
+  const multi = (kind === 'set' || kind === 'seq') && Array.isArray(data) &&
+                data.length > 1 && data.every(x => /^\d+$/.test(String(x)));
+  if (multi) {
+    // Множинна відповідь: кожен номер — свій блок, між ними 1000 мс.
+    // seqParts кожної групи може мати внутрішні паузи (для 12 тощо),
+    // тому межу ставимо між ГРУПАМИ, а не всередині.
+    const parts = [];
+    data.forEach((n, i) => {
+      const grp = seqParts([n], color);
+      if (!grp.length) return;
+      if (parts.length) parts.push(gap(K.MULTI_BETWEEN));
+      parts.push(...grp);
+    });
+    return [head(), parts.join(';'), tail()].filter(Boolean).join(';');
+  }
+
+  // ВІДПОВІДНІСТЬ: суть завдання — перетягнути варіант у лівий рядок,
+  // тож показуємо ПОРЯДОК варіантів у лівій колонці тим самим ритмом,
+  // що й множинна відповідь. «1-3 2-1 3-5 4-2» → «3 1 5 2».
+  if (kind === 'pairs') {
+    const order = matchingToOrder(data);
+    if (order) {
+      const parts = [];
+      order.forEach(n => {
+        const grp = seqParts([n], color);
+        if (!grp.length) return;
+        if (parts.length) parts.push(gap(K.MULTI_BETWEEN));
+        parts.push(...grp);
+      });
+      return [head(), parts.join(';'), tail()].filter(Boolean).join(';');
+    }
+  }
+
+  let steps = assemble(buildParts(kind, data, color, false), 12);
+  if (steps.length + 2 > 12 && kind === 'pairs') {
+    // довга відповідність: пробуємо щільніший ритм замість зливання пауз,
+    // бо злиття стирає саму різницю «межа пари / межа всередині пари»
+    steps = assemble(buildParts(kind, data, color, true), 12);
+  }
+  if (!steps.length) return '';
+  return [head(), ...steps, tail()].filter(Boolean).join(';');
+}
+
+/* =========================================================================
+   ПЛЕЄР: скрипт → послідовність подій часу
+   ========================================================================= */
+let token = 0;              // скасування поточного відтворення
+let lastScript = '';
+let stats = { total: 0, ok: 0 };
+let current = null;         // { answer, canonical, label }
+
+const $ = id => document.getElementById(id);
+const ledEl = $('led');
+
+function scriptToSegments(script) {
+  const segs = [];
+  let t = 0;
+  for (const st of script.split(';')) {
+    if (!st) continue;
+    const p = st.split(':');
+    const color = p[1];
+    if (color === 'W') {
+      const ms = parseInt(p[3], 10);
+      segs.push({ t, ms, color: null, isPause: true });
+      t += ms;
+      continue;
+    }
+    if (p[2] === 'ON') {
+      const ms = parseInt(p[3], 10);
+      segs.push({ t, ms, color });
+      t += ms;
+    } else if (p[2] === 'SP') {
+      const on = parseInt(p[2 + 0] && p[3], 10);   // p[3] = тривалість
+      const off = parseInt(p[4], 10);              // p[4] = пауза
+      const n = parseInt(p[5], 10);
+      for (let i = 0; i < n; i++) {
+        segs.push({ t, ms: on, color });
+        t += on;
+        if (i < n - 1) { segs.push({ t, ms: off, color: null, isPause: true }); t += off; }
+      }
+    }
+  }
+  return { segs, total: t };
+}
+
+function drawTimeline(segs, total) {
+  const tl = $('timeline');
+  tl.querySelectorAll('.tl-bar').forEach(e => e.remove());
+  for (const s of segs) {
+    const d = document.createElement('div');
+    d.className = 'tl-bar';
+    d.style.left = (s.t / total * 100) + '%';
+    d.style.width = Math.max(0.4, s.ms / total * 100) + '%';
+    d.style.background = s.color ? PROFILE.colors[s.color] : 'transparent';
+    if (!s.color) d.style.background = 'transparent';
+    tl.appendChild(d);
+  }
+  $('tlTotal').textContent = (total / 1000).toFixed(1) + ' с';
+}
+
+function ledOn(color) {
+  ledEl.style.background = PROFILE.colors[color] || '#000';
+  ledEl.style.boxShadow = '0 0 26px 8px ' + hexA(PROFILE.colors[color], .55) + ', 0 0 60px 20px ' + hexA(PROFILE.colors[color], .22);
+  ledEl.classList.add('on');
+}
+function ledOff() {
+  ledEl.style.background = 'var(--led-off)';
+  ledEl.style.boxShadow = 'none';
+  ledEl.classList.remove('on');
+}
+function hexA(hex, a) {
+  if (!hex || hex[0] !== '#') return 'transparent';
+  const n = parseInt(hex.slice(1), 16);
+  return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')';
+}
+
+async function playScript(script) {
+  // Токен видаємо ПІСЛЯ stopPlaying(): інакше stopPlaying() збільшує його
+  // ще раз і нове відтворення скасовує саме себе — LED не вмикається ніколи.
+  stopPlaying();
+  const my = ++token;
+  lastScript = script;
+  if (!script) { $('playBtn').textContent = '▶ Показати сигнал'; return; }
+  const { segs, total } = scriptToSegments(script);
+  drawTimeline(segs, total);
+  const t0 = performance.now();
+  $('playBtn').disabled = true;
+  $('playBtn').textContent = '● Сигнал…';
+  const head = $('tlHead');
+
+  for (const s of segs) {
+    if (my !== token) break;
+    const wait = s.t - (performance.now() - t0);
+    if (wait > 1) await sleep(wait);
+    if (my !== token) break;
+    if (s.color) ledOn(s.color); else ledOff();
+    if (head) {
+      const p = (s.t + s.ms) / total * 100;
+      head.style.left = Math.min(100, p) + '%';
+    }
+    const end = s.t + s.ms;
+    const w2 = end - (performance.now() - t0);
+    if (w2 > 1) await sleep(w2);
+  }
+  if (my === token) {
+    // Хвіст — це ON:120, прошивка гасить діод одразу після delay(120).
+    // Раніше ledOff() викликався безпосередньо — і синій горів до наступного
+    // кадру (~16 мс), тобто довше за реальні 120 мс. Ставимо рівно межу.
+    const overrun = (performance.now() - t0) - total;
+    if (overrun > 1) await sleep(1);
+    ledOff();
+    if (head) head.style.left = '0';
+    $('playBtn').disabled = false;
+    $('playBtn').textContent = '▶ Показати ще раз';
+  }
+}
+
+let playing = false;
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function stopPlaying() {
+  token++;
+  ledOff();
+  const b = $('playBtn');
+  b.disabled = false;
+  b.textContent = lastScript ? '▶ Показати ще раз' : '▶ Показати сигнал';
+}
+
+/* =========================================================================
+   РЕЖИМИ
+   ========================================================================= */
+const MODES = [
+  { id: 'single',  name: 'Одна відповідь',   desc: 'випадковий номер 1–4 з одного завдання' },
+  { id: 'multi',   name: 'Кілька відповідей', desc: '2–3 правильні номери з 5–6 варіантів' },
+  { id: 'match',   name: 'Відповідність',     desc: 'рядки 1–4 → варіанти А–Д: лише порядок' },
+  { id: 'number',  name: 'Числова',           desc: 'число, з десятковою крапкою або без' },
+  { id: 'order',   name: 'Впорядкування',     desc: 'послідовність 1–4 у певному порядку' },
+  { id: 'full',    name: 'Повний рандом',     desc: 'будь-який тип, включно з відмовою' },
+  { id: 'own',     name: 'Перевірити введене',desc: 'введіть відповідь — система її покаже' }
+];
+let mode = 'single';
+
+const rnd = n => Math.floor(Math.random() * n);
+const pick = arr => arr[rnd(arr.length)];
+const shuffled = arr => { const a = arr.slice(); for (let i = a.length - 1; i > 0; i--) { const j = rnd(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const LETTERS = ['А', 'Б', 'В', 'Г', 'Д'];
+
+function newSingle() {
+  const n = 1 + rnd(4);
+  return { answer: String(n), label: 'Одна відповідь', type: 'single' };
+}
+function newMulti() {
+  const opts = 5 + rnd(2);                     // 5 або 6 варіантів
+  const count = 2 + rnd(2);                    // 2 або 3 правильні
+  const nums = shuffled(Array.from({ length: opts }, (_, i) => i + 1)).slice(0, count).sort((a, b) => a - b);
+  return { answer: nums.join(' '), label: 'Кілька відповідей', type: 'multi' };
+}
+function newMatch() {
+  // Як у справжньому завданні НМТ: у лівій колонці рядки 1–4, у правій —
+  // варіанти А–Д, і КОЖЕН рядок отримує свій варіант. Варіант може
+  // повторитися (два рядки → той самий «прислівник»), а може й не
+  // використатись зовсім — саме тому відповідь і є порядком варіантів,
+  // а не набором пар.
+  const used = 4 + rnd(2);                     // скільки варіантів реально задіяно
+  const pool = shuffled(LETTERS.slice(0, used));
+  const order = [];
+  for (let i = 0; i < 4; i++) order.push(pick(pool));   // усі 4 рядки заповнені
+  return {
+    answer: order.map((L, i) => (i + 1) + '-' + L).join(' '),
+    order,
+    label: 'Відповідність',
+    type: 'match'
+  };
+}
+function newNumber() {
+  const style = rnd(3);
+  let v;
+  if (style === 0) v = String(1 + rnd(99));                       // ціле 1–99
+  else if (style === 1) v = (1 + rnd(30)) + '.' + (1 + rnd(9));   // 1.1 – 30.9
+  else v = (1 + rnd(9)) + '.' + (10 + rnd(89)) / 10;              // 1.1 – 9.9 з одним знаком
+  if (style === 2) v = (1 + rnd(9)) + '.' + (1 + rnd(9));
+  return { answer: String(v), label: 'Числова', type: 'number' };
+}
+function newOrder() {
+  const n = 3 + rnd(2);                        // 3 або 4 елементи
+  const nums = shuffled(Array.from({ length: n }, (_, i) => i + 1));
+  return { answer: nums.join(' '), label: 'Впорядкування', type: 'order' };
+}
+function newFail() {
+  const kinds = ['розмито', 'моделі розходяться', 'занадто темно'];
+  const k = pick(kinds);
+  return { answer: '!FAIL: ' + k, label: 'Відмова (не розпізнано)', type: 'fail' };
+}
+function newRandom() {
+  const gens = [newSingle, newMulti, newMatch, newNumber, newOrder, newFail];
+  const weighted = [...gens, newSingle, newSingle, newMatch, newNumber];
+  return pick(weighted)();
+}
+
+function startRound() {
+  const g = $('answerInput');
+  const r = $('result');
+  r.className = 'result';
+  g.className = '';
+  g.disabled = false;
+  g.value = '';
+  $('checkBtn').disabled = false;
+
+  if (mode === 'own') {
+    $('answerLabel').textContent = 'Введіть відповідь — система її покаже';
+    $('answerHint').innerHTML = 'Формати: <b>3</b> · <b>1 4 5</b> · <b>1-3 2-1</b> · <b>25.5</b> · <b>4 3 1 2</b> · <b>[ОДНА] 3</b> · <b>!FAIL: …</b>';
+    current = null;
+    stopPlaying();
+    $('playBtn').textContent = '▶ Показати';
+    return;
+  }
+
+  current = mode === 'single' ? newSingle()
+          : mode === 'multi' ? newMulti()
+          : mode === 'match' ? newMatch()
+          : mode === 'number' ? newNumber()
+          : mode === 'order' ? newOrder()
+          : newRandom();
+
+  $('answerLabel').textContent = 'Що показала система?';
+  $('answerHint').innerHTML = hintFor(current);
+  playCurrent();
+}
+
+function hintFor(c) {
+  const k = answerKey(c.answer);
+  const kind = k[0];
+  if (kind === 'fail') return 'Відмова: введіть <b>!FAIL</b> або <b>fail</b>.';
+  if (kind === 'pairs') return 'Введіть номери варіантів згори вниз, через пробіл: <b>1 4 3 2</b> — варіант для рядка 1, потім для 2, і так далі. Літери теж приймаються (<b>А Г В Б</b>).';
+  if (kind === 'num') return 'Введіть число. Кому та крапку можна ставити будь-як.';
+  if (kind === 'seq') return 'Введіть номери в тому порядку, у якому вони прозвучали.';
+  return 'Введіть номери через пробіл (порядок не важливий).';
+}
+
+function playCurrent() {
+  if (mode === 'own') {
+    const text = $('answerInput').value.trim();
+    if (!text) { flashInput('bad'); return; }
+    // чи валідна взагалі така відповідь?
+    const k = answerKey(text);
+    if (k[0] === 'empty') { flashInput('bad'); return; }
+    const script = ledScriptFor(text, true);
+    lastScript = script;
+    playScript(script);
+    return;
+  }
+  if (!current) return;
+  // окрема позначка [ОДНА] — малює блакитним, як на залізі
+  const script = ledScriptFor(current.answer, !String(current.answer).startsWith('[ОДНА]'));
+  playScript(script);
+}
+
+function flashInput(cls) {
+  const g = $('answerInput');
+  g.className = cls;
+  setTimeout(() => { g.className = ''; }, 600);
+}
+
+/* =========================================================================
+   ПЕРЕВІРКА
+   ========================================================================= */
+/** Суворе порівняння того самого ключа (як у server.py answer_key). */
+function sameKey(a, b) {
+  const A = answerKey(a), B = answerKey(b);
+  if (A[0] === 'fail' || B[0] === 'fail') return A[0] === 'fail' && B[0] === 'fail';
+  if (A[0] !== B[0]) return false;
+  if (A[0] === 'pairs') return JSON.stringify(A[1]) === JSON.stringify(B[1]);
+  if (A[0] === 'num') return parseFloat(A[1]) === parseFloat(B[1]);
+  if (A[0] === 'seq') return A[1].join(' ') === B[1].join(' ');
+  if (A[0] === 'set') return A[1].join(' ') === B[1].join(' ');
+  return false;
+}
+
+/** Порівняння для КОНКРЕТНОГО завдання: враховує його тип. */
+function matchesTask(userAnswer, task) {
+  const A = answerKey(userAnswer), B = answerKey(task.answer);
+  if (A[0] === 'fail' || B[0] === 'fail') return A[0] === 'fail' && B[0] === 'fail';
+  const nums = arr => arr.split(' ').filter(Boolean).map(Number).sort((x, y) => x - y).join(' ');
+  if (B[0] === 'seq' && task.type === 'multi') {
+    // множинний вибір: порядок не важливий
+    if (A[0] !== 'seq' && A[0] !== 'set') return false;
+    return nums(A[1].join(' ')) === nums(B[1].join(' '));
+  }
+  if (B[0] === 'pairs') {
+    // Відповідність = порядок варіантів у лівій колонці. Приймаємо і сам
+    // порядок («А Г А В» / «1 4 1 3»), і пари в тому ж порядку.
+    const want = B[1].map(p => String(p[1]));
+    let got = null;
+    if (A[0] === 'pairs') got = A[1].map(p => String(p[1]));
+    else if ((A[0] === 'seq' || A[0] === 'set') && A[1].length === want.length) got = A[1].map(String);
+    return !!got && got.length === want.length && got.every((v, i) => v === want[i]);
+  }
+  if (B[0] === 'num') return A[0] === 'num' && parseFloat(A[1]) === parseFloat(B[1]);
+  if (B[0] === 'seq') return A[0] === 'seq' && A[1].join(' ') === B[1].join(' ');
+  if (B[0] === 'set') return (A[0] === 'set' || A[0] === 'seq') && nums(A[1].join(' ')) === nums(B[1].join(' '));
+  return sameKey(userAnswer, task.answer);
+}
+
+function checkAnswer() {
+  if (mode === 'own') { playCurrent(); return; }
+  if (!current) return;
+  const input = $('answerInput');
+  const val = input.value.trim();
+  const r = $('result');
+  if (!val) { flashInput('bad'); return; }
+
+  stats.total++;
+  const ok = matchesTask(val, current);
+  if (ok) stats.ok++;
+
+  input.disabled = true;
+  $('checkBtn').disabled = true;
+
+  if (ok) {
+    input.className = 'ok';
+    r.className = 'result show ok';
+    r.innerHTML = '✓ Правильно — це <span class="correct">' + canonical(current.answer) + '</span>';
+  } else {
+    input.className = 'bad';
+    r.className = 'result show bad';
+    r.innerHTML = '✕ Ні. Система показала <span class="correct">' + canonical(current.answer) +
+                  '</span> <span style="opacity:.75">(' + current.label + ')</span>';
+  }
+  renderStats();
+  setTimeout(() => { if (!$('answerInput').disabled) return; startRound(); }, 1400);
+}
+
+function renderStats() {
+  const pct = stats.total ? Math.round(stats.ok / stats.total * 100) : 0;
+  $('stats').innerHTML = 'Спроб: <b>' + stats.total + '</b> · Правильно: <b>' + stats.ok +
+    '</b> · Точність: <b>' + pct + '%</b>';
+}
+
+/* =========================================================================
+   UI
+   ========================================================================= */
+function renderModes() {
+  const host = $('modes');
+  host.innerHTML = '';
+  MODES.forEach(m => {
+    const d = document.createElement('div');
+    d.className = 'mode' + (m.id === mode ? ' active' : '');
+    d.innerHTML = '<b>' + m.name + '</b><small>' + m.desc + '</small>';
+    d.onclick = () => {
+      mode = m.id;
+      renderModes();
+      renderModesUI();
+      startRound();
+    };
+    host.appendChild(d);
+  });
+}
+
+function renderModesUI() {
+  if (mode === 'own') {
+    $('playBtn').textContent = '▶ Показати введене';
+    $('checkBtn').textContent = 'Показати';
+    $('skipBtn').style.display = 'none';
+    $('replayBtn').style.display = 'none';
+  } else {
+    $('playBtn').textContent = '▶ Показати сигнал';
+    $('checkBtn').textContent = 'Перевірити';
+    $('skipBtn').style.display = '';
+    $('replayBtn').style.display = '';
+  }
+}
+
+function renderLegend() {
+  $('legend').innerHTML = `
+    <b>Цифра N</b> = N спалахів (340&nbsp;мс), пауза між ними 250&nbsp;мс.<br>
+    <b>Колір:</b> зелений — звичайна відповідь, блакитний — <code>[ОДНА]</code> (не підтверджена), червоний — відмова.
+    <table>
+      <tr><td>1 червоний спалах (300 мс)</td><td><b>десяткова крапка</b></td></tr>
+      <tr><td>пауза 600 мс</td><td>межа між цифрами</td></tr>
+      <tr><td>пауза 1000 мс</td><td>межа між номерами</td></tr>
+      <tr><td>пауза 1600 мс</td><td>нова пара (відповідність)</td></tr>
+      <tr><td>тиша 1200 мс</td><td>цифра <b>0</b> (у нуля немає спалахів)</td></tr>
+      <tr><td>3 короткі червоні</td><td>«моделі розходяться»</td></tr>
+      <tr><td>1 довге червоне (900 мс)</td><td>інша відмова</td></tr>
+    </table>
+    <br><b>Приклади:</b><br>
+    <code>3</code> — зел×3<br>
+    <code>1 4 5</code> — зел1 · 1000 · зел4 · 1000 · зел5<br>
+    <code>25.5</code> — зел2 · 600 · зел5 · 250 <b>ЧЕРВ</b> 500 · зел5<br>
+    <code>1-3 2-1</code> — зел1 · 1000 · зел3 · 1000 · зел2 · 1000 · зел1
+  `;
+}
+
+/* ---------- події ---------- */
+$('tlHide').onchange = () => { $('tlWrap').classList.toggle('hidden', $('tlHide').checked); };
+$('playBtn').onclick = () => playCurrent();
+$('replayBtn').onclick = () => { if (lastScript) playScript(lastScript); };
+$('skipBtn').onclick = () => startRound();
+$('checkBtn').onclick = () => checkAnswer();
+$('answerInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); if (mode === 'own') playCurrent(); else checkAnswer(); }
+});
+
+// Пробіл = відтворити ще раз / показати
+// (Enter у полі — перевірка/показ; пробіл лише коли фокус поза полем)
+document.addEventListener('keydown', e => {
+  if (document.activeElement === $('answerInput')) return;
+  if (e.code === 'Space') { e.preventDefault(); playCurrent(); }
+});
+
+renderModes();
+renderModesUI();
+renderLegend();
+renderStats();
+startRound();
+</script>
+</body>
+</html>
