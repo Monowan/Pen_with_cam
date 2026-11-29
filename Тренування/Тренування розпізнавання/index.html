@@ -838,7 +838,6 @@ function analyzeBody(segs) {
 }
 
 /* ---------- курсор таймлайну ---------- */
-let headRun = null;      // текущий rAF-цикл курсора
 
 /** Ставить курсор у початок і глушить попередній цикл. */
 const raf = typeof requestAnimationFrame === 'function'
@@ -848,23 +847,39 @@ const caf = typeof cancelAnimationFrame === 'function'
   : id => { if (typeof clearTimeout === 'function') clearTimeout(id); };
 
 function headReset() {
-  if (headRun) { caf(headRun); headRun = null; }
+  if (headLoop) { caf(headLoop); headLoop = null; }
   const h = $('tlHead');
   if (h) h.style.left = '0%';
 }
 
-/** Ведe курсор за реальним часом відтворення: один rAF-цикл на прогін,
- *  позиція завжди монотонна, тому скачків і відкатів немає навіть тоді,
- *  коли відтворення стоїть на паузі-очікуванні кнопки. */
-function moveHead(head, t0, total) {
-  if (headRun) return;                       // цикл уже працює
+/** Курсор рухається за ЧАСОМ СИГНАЛУ: доки грає блок — їде, доки стоїть
+ *  пауза-очікування кнопки — стоїть. Рух плавний (крок 16 мс), тому блоку
+ *  з 3 спалахів відповідає рівний рух, а не стрибок на межах сегментів. */
+let headLoop = null;
+
+function moveHead(head, pos, total) {
+  if (!head || !(total > 0)) return;
+  const pct = Math.min(100, Math.max(0, pos / total * 100));
+  head.style.left = pct + '%';
+}
+
+/** Ведe курсор плавно до позиції to (мс сигналу) за duration мс.
+ *  Старт — там, де курсор стоїть ЗАРАЗ, тому після будь-якої зупинки рух
+ *  починається з місця, а не стрибком. */
+function glideHead(head, to, total, duration) {
+  if (headLoop) { caf(headLoop); headLoop = null; }
+  if (!head || !(total > 0)) return;
+  const start = head.style.left ? parseFloat(head.style.left) * total / 100 : 0;
+  const span = to - start;
+  if (!(duration > 0) || Math.abs(span) < 0.01) { moveHead(head, to, total); return; }
+  const wall = performance.now();
   const step = () => {
-    headRun = null;
-    const ms = Math.min(total, performance.now() - t0);
-    head.style.left = Math.min(100, ms / total * 100) + '%';
-    if (ms < total) headRun = raf(step);
+    headLoop = null;
+    const k = Math.min(1, (performance.now() - wall) / duration);
+    moveHead(head, start + span * k, total);
+    if (k < 1) headLoop = raf(step);
   };
-  step();
+  headLoop = raf(step);
 }
 
 async function playScript(script) {
@@ -901,9 +916,11 @@ async function playScript(script) {
     if (wait > 1) await sleep(wait);
     if (my !== token) break;
     if (s.color) ledOn(s.color); else ledOff();
-    // Курсор веде ЖИВИЙ таймер на requestAnimationFrame, а не сегменти:
-    // тоді він рухається рівно з плином часу, без ривків на кожній межі.
-    if (head) moveHead(head, t0, total);
+    // Курсор плавно їде через увесь сегмент — і спалах, і паузу. На
+    // зупинці-очікуванні кнопки він нерухомий (сигнал теж стоїть).
+    // Швидкість рахуємо від останнього кадру (headPos), а не від початку
+    // сегмента: інакше після паузи-зупинки був ривок «наздоганяння».
+    if (head) { glideHead(head, s.t + s.ms, total, s.ms); }
     // Паузу чекаємо ЗАВЖДИ (ритм не збивається), але кнопку показуємо
     // лише після неї — тоді діод справді погашений і пауза вже минула.
     const end = s.t + s.ms;
