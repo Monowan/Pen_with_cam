@@ -782,15 +782,6 @@ function hexA(hex, a) {
   return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + a + ')';
 }
 
-/* isNumberBoundary оголошено нижче — одна функція на весь файл. */
-
-/** Тривалість одного блоку (числа) — від початку до першої межі між числами. */
-function blockEnd(segs, start, total) {
-  for (let i = start; i < segs.length; i++) {
-    if (isNumberBoundary(segs[i])) return segs[i].t + segs[i].ms;
-  }
-  return total;
-}
 
 /** Чи пауза такої довжини — МЕЖА МІЖ ЧИСЛАМИ (0.6–1.6 с), а не звичайна
  *  межа цифр (250 мс) і не пауза біля десяткової крапки (500 мс).
@@ -846,6 +837,36 @@ function analyzeBody(segs) {
   return { bodyStart, bodyEnd, bounds };
 }
 
+/* ---------- курсор таймлайну ---------- */
+let headRun = null;      // текущий rAF-цикл курсора
+
+/** Ставить курсор у початок і глушить попередній цикл. */
+const raf = typeof requestAnimationFrame === 'function'
+  ? requestAnimationFrame.bind(null) : cb => setTimeout(cb, 16);
+const caf = typeof cancelAnimationFrame === 'function'
+  ? cancelAnimationFrame.bind(null)
+  : id => { if (typeof clearTimeout === 'function') clearTimeout(id); };
+
+function headReset() {
+  if (headRun) { caf(headRun); headRun = null; }
+  const h = $('tlHead');
+  if (h) h.style.left = '0%';
+}
+
+/** Ведe курсор за реальним часом відтворення: один rAF-цикл на прогін,
+ *  позиція завжди монотонна, тому скачків і відкатів немає навіть тоді,
+ *  коли відтворення стоїть на паузі-очікуванні кнопки. */
+function moveHead(head, t0, total) {
+  if (headRun) return;                       // цикл уже працює
+  const step = () => {
+    headRun = null;
+    const ms = Math.min(total, performance.now() - t0);
+    head.style.left = Math.min(100, ms / total * 100) + '%';
+    if (ms < total) headRun = raf(step);
+  };
+  step();
+}
+
 async function playScript(script) {
   // Токен видаємо ПІСЛЯ stopPlaying(): інакше stopPlaying() збільшує його
   // ще раз і нове відтворення скасовує саме себе — LED не вмикається ніколи.
@@ -861,6 +882,7 @@ async function playScript(script) {
   $('playBtn').disabled = true;
   $('playBtn').textContent = '● Сигнал…';
   nextBtn.style.display = 'none';
+  headReset();
 
   const { bounds } = analyzeBody(segs);
   // Стан безпеки: на межі кнопку НЕ показуємо, поки не дочекалися реальної
@@ -876,10 +898,9 @@ async function playScript(script) {
     if (wait > 1) await sleep(wait);
     if (my !== token) break;
     if (s.color) ledOn(s.color); else ledOff();
-    if (head) {
-      const p = (s.t + s.ms) / total * 100;
-      head.style.left = Math.min(100, p) + '%';
-    }
+    // Курсор веде ЖИВИЙ таймер на requestAnimationFrame, а не сегменти:
+    // тоді він рухається рівно з плином часу, без ривків на кожній межі.
+    if (head) moveHead(head, t0, total);
     // Паузу чекаємо ЗАВЖДИ (ритм не збивається), але кнопку показуємо
     // лише після неї — тоді діод справді погашений і пауза вже минула.
     const end = s.t + s.ms;
@@ -908,7 +929,8 @@ async function playScript(script) {
     const overrun = (performance.now() - t0) - total;
     if (overrun > 1) await sleep(1);
     ledOff();
-    if (head) head.style.left = '0';
+    if (head) head.style.left = '100%';
+    headReset();
     nextBtn.style.display = 'none';
     $('playBtn').disabled = false;
     $('playBtn').textContent = '▶ Показати ще раз';
@@ -952,6 +974,7 @@ function stopPlaying() {
   token++;
   if (resumeStop) { const f = resumeStop; resumeStop = null; f(); }
   $('nextBtn').style.display = 'none';
+  headReset();
   ledOff();
   const b = $('playBtn');
   b.disabled = false;
