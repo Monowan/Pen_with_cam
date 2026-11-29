@@ -907,6 +907,10 @@ async function playScript(script) {
     const s = segs[i];
     if (head) glideHead(head, s.t + s.ms, total, s.ms);
 
+    // Пауза (роздільник або звичайна) завжди гасить діод — інакше останній
+    // спалах перед довгою паузою лишається горіти.
+    if (!s.color) ledOff();
+
     if (bounds.indexOf(i) >= 0) {
       // Довга пауза-роздільник: показуємо кнопку і чекаємо натискання.
       // Курсор уже доїхав до початку паузи і стоїть.
@@ -919,7 +923,7 @@ async function playScript(script) {
     }
 
     // Звичайний сегмент: показати/погасити і витримати його тривалість.
-    if (s.color) ledOn(s.color); else ledOff();
+    if (s.color) ledOn(s.color);
     if (s.ms > 1) await sleep(s.ms);
     if (my !== token) return;
   }
