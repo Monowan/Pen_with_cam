@@ -471,6 +471,12 @@ def _multi_answer_script(nums, color="G") -> str:
     Користувач так і сформулював: «блимати стільки разів, який номер
     правильної відповіді, між правильними відповідями секундна пауза».
 
+    ЦЕЙ ЖЕ РИТМ ВИКОРИСТОВУЄТЬСЯ ДЛЯ ЗАВДАНЬ НА ВІДПОВІДНІСТЬ.
+    Див. _matching_to_order(): там показується не пара «1-3», а просто
+    номер варіанта, який треба перетягнути в рядок 1 — тобто для
+    «1-3 2-1 3-5 4-2» на LED іде «3 1 5 2», і це звичайна множинна
+    відповідь із чотирма номерами.
+
     Тобто для «1 4» — один блим, пауза 1 с, чотири блими.
     Кожен номер показується ЯК ЙОГО НОМЕР, а не як один спалах на варіант:
       «1 4 5» = ● ▁▁▁▁ ●●●● ▁▁▁▁ ●●●●●
@@ -490,6 +496,36 @@ def _multi_answer_script(nums, color="G") -> str:
         # цифра N = N спалахів; n=0 — рідкісний випадок, покажемо паузою
         parts.extend(_seq_parts([n], color))
     return ";".join(parts)
+
+
+
+def _matching_to_order(pairs):
+    """Відповідність → порядок варіантів для лівої колонки.
+
+    Суть завдання на ВІДПОВІДНІСТЬ (як у «зразок сайту.html»): у лівій
+    колонці рядки 1–4, у правій — варіанти А–Д. Учень «перетягує» варіант
+    у рядок. Отже відповідь — це НЕ пари «1-А 2-Б», а послідовність:
+    який варіант стоїть у рядку 1, потім у рядку 2, і так далі.
+
+        1-А 2-Г 3-А 4-В   →   1 4 1 3
+
+    Порядок номерів тут ВАЖЛИВИЙ (це і є відповідь), тому показ передаємо
+    у _multi_answer_script без сортування.
+
+    Повертає список номерів або None, якщо пари не годяться.
+    """
+    pairs = [(str(a), str(b)) for a, b in pairs]
+    if not pairs:
+        return None
+    # рядки мають іти 1, 2, 3, 4... без пропусків і повторів
+    rows = [a for a, _ in pairs]
+    for i, a in enumerate(rows):
+        if not a.isdigit() or int(a) != i + 1:
+            return None
+    order = [b for _, b in pairs]
+    if not all(b.isdigit() for b in order):
+        return None
+    return order
 
 
 def led_script_for(answer: str, confirmed: bool = True) -> str:
@@ -518,6 +554,13 @@ def led_script_for(answer: str, confirmed: bool = True) -> str:
              and all(str(x).isdigit() for x in data))
     if multi:
         return _join(_head(), _multi_answer_script(data, color), _tail())
+
+    # ВІДПОВІДНІСТЬ: показуємо порядок варіантів у лівій колонці тим самим
+    # ритмом, що й множинна відповідь («1-3 2-1 3-5 4-2» → «3 1 5 2»).
+    if kind == "pairs":
+        order = _matching_to_order(data)
+        if order:
+            return _join(_head(), _multi_answer_script(order, color), _tail())
 
     body = _fit(*_build_parts(kind, data, color))
     if not body:
