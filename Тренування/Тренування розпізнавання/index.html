@@ -870,8 +870,11 @@ function moveHead(head, t0, total) {
 async function playScript(script) {
   // Токен видаємо ПІСЛЯ stopPlaying(): інакше stopPlaying() збільшує його
   // ще раз і нове відтворення скасовує саме себе — LED не вмикається ніколи.
-  stopPlaying();
+  // НЕ stopPlaying(): він викликає headReset()+ledOff() і, головне, розбудити
+  // pauseForUser → Promise резолвиться, і два прогони йдуть одночасно.
+  // Досить лише збільшити токен — старий цикл сам побачить my!==token.
   const my = ++token;
+  if (resumeStop) { const f = resumeStop; resumeStop = null; f(); }
   lastScript = script;
   if (!script) { $('playBtn').textContent = '▶ Показати сигнал'; return; }
   const { segs, total } = scriptToSegments(script);
@@ -957,7 +960,14 @@ function pauseForUser(my, btn) {
       resolve(ok);
     };
     resumeStop = () => done(false);            // stopPlaying() теж розбудить
-    btn.onclick = () => { nextClickAt = performance.now(); done(true); };
+    btn.onclick = () => {
+      // Ховаємо кнопку САМЕ ТУТ, синхронно: інакше вона лишається видимою до
+      // наступного кадру, і той самий клік (або авто-клік) спрацьовує вдруге
+      // → очікування завершується одразу, блок проскакує, діод гасне.
+      btn.style.display = 'none';
+      nextClickAt = performance.now();
+      done(true);
+    };
     btn.textContent = '▶ Наступне число';
     btn.style.display = '';
     // Текст и видимість змінюються в ОДНОМУ кадрі: інакше розкладка кнопки
@@ -968,7 +978,23 @@ function pauseForUser(my, btn) {
   });
 }
 
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+/* Точне очікування. setTimeout у браузері (і особливо в headless) може
+ * віддати кадр пізніше на десятки мс, тому після кліку програш «доганяв» час
+ * і спалахи злипались. Тут чекаємо на кадри й виходимо, коли час вичерпано —
+ * кожен крок має власний rAF, тож фактична тривалість збігається з задумом. */
+function sleep(ms) {
+  const step = 16;
+  if (ms <= 0) return Promise.resolve();
+  return new Promise(resolve => {
+    const end = performance.now() + ms;
+    const tick = () => {
+      const left = end - performance.now();
+      if (left <= step) setTimeout(resolve, Math.max(0, left));
+      else raf(tick);
+    };
+    raf(tick);
+  });
+}
 
 function stopPlaying() {
   token++;
