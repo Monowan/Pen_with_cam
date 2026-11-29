@@ -883,18 +883,14 @@ function glideHead(head, to, total, duration) {
 }
 
 async function playScript(script) {
-  // Токен видаємо ПІСЛЯ stopPlaying(): інакше stopPlaying() збільшує його
-  // ще раз і нове відтворення скасовує саме себе — LED не вмикається ніколи.
-  // НЕ stopPlaying(): він викликає headReset()+ledOff() і, головне, розбудити
-  // pauseForUser → Promise резолвиться, і два прогони йдуть одночасно.
-  // Досить лише збільшити токен — старий цикл сам побачить my!==token.
+  // Новий прогін скасовує попередній: досить збільшити токен і розбудити
+  // старе очікування — старий цикл побачить my!==token і вийде.
   const my = ++token;
   if (resumeStop) { const f = resumeStop; resumeStop = null; f(); }
   lastScript = script;
   if (!script) { $('playBtn').textContent = '▶ Показати сигнал'; return; }
   const { segs, total } = scriptToSegments(script);
   drawTimeline(segs, total);
-  const t0 = performance.now();
   const head = $('tlHead');
   const nextBtn = $('nextBtn');
   $('playBtn').disabled = true;
@@ -902,59 +898,36 @@ async function playScript(script) {
   nextBtn.style.display = 'none';
   headReset();
 
+  // Межі між цифрами — це довгі паузи (1000 мс). На такій паузі сигнал
+  // ЗУПИНЯЄТЬСЯ і чекає кнопку, а далі йде з того самого місця.
   const { bounds } = analyzeBody(segs);
-  // Стан безпеки: на межі кнопку НЕ показуємо, поки не дочекалися реальної
-  // паузи. Без цього кнопка ловилась раніше часу (клік приходив, коли
-  // спалах ще горить) — і була ненатискуваною через animate().
-  let atBound = false;
 
   for (let i = 0; i < segs.length; i++) {
-    if (my !== token) break;
+    if (my !== token) return;
     const s = segs[i];
-    if (bounds.indexOf(i) >= 0) atBound = true;
-    const wait = s.t - (performance.now() - t0);
-    if (wait > 1) await sleep(wait);
-    if (my !== token) break;
-    if (s.color) ledOn(s.color); else ledOff();
-    // Курсор плавно їде через увесь сегмент — і спалах, і паузу. На
-    // зупинці-очікуванні кнопки він нерухомий (сигнал теж стоїть).
-    // Швидкість рахуємо від останнього кадру (headPos), а не від початку
-    // сегмента: інакше після паузи-зупинки був ривок «наздоганяння».
-    if (head) { glideHead(head, s.t + s.ms, total, s.ms); }
-    // Паузу чекаємо ЗАВЖДИ (ритм не збивається), але кнопку показуємо
-    // лише після неї — тоді діод справді погашений і пауза вже минула.
-    const end = s.t + s.ms;
-    const w2 = end - (performance.now() - t0);
-    if (w2 > 1) await sleep(w2);
-    if (my !== token) break;
-    if (!atBound) continue;
-    atBound = false;
-    // Межа між числами: тут уже темно і пауза минула — можна натискати.
-    // Показ кнопки й очікування — в одному синхронному місці: обробник
-    // встигає прив'язатись до того, як кнопка стане видимою.
-    const go = await pauseForUser(my, nextBtn);
-    if (my !== token) break;
-    $('playBtn').textContent = '● Сигнал…';
-    if (go) {
-      // Реакція на клік — як пауза між цифрами (250 мс), щоб ритм
-      // рукости не «перескакував» і перша цифра встигала показатись.
-      await sleep(250);
-      if (my !== token) break;
+    if (head) glideHead(head, s.t + s.ms, total, s.ms);
+
+    if (bounds.indexOf(i) >= 0) {
+      // Довга пауза-роздільник: показуємо кнопку і чекаємо натискання.
+      // Курсор уже доїхав до початку паузи і стоїть.
+      const go = await pauseForUser(my, nextBtn);
+      if (my !== token) return;
+      $('playBtn').textContent = '● Сигнал…';
+      if (!go) return;
+      // Продовжуємо з початку наступного сегмента — без перерахунку часу.
+      continue;
     }
+
+    // Звичайний сегмент: показати/погасити і витримати його тривалість.
+    if (s.color) ledOn(s.color); else ledOff();
+    if (s.ms > 1) await sleep(s.ms);
+    if (my !== token) return;
   }
-  if (my === token) {
-    // Хвіст — це ON:120, прошивка гасить діод одразу після delay(120).
-    // Раніше ledOff() викликався безпосередньо — і синій горів до наступного
-    // кадру (~16 мс), тобто довше за реальні 120 мс. Ставимо рівно межу.
-    const overrun = (performance.now() - t0) - total;
-    if (overrun > 1) await sleep(1);
-    ledOff();
-    if (head) head.style.left = '100%';
-    headReset();
-    nextBtn.style.display = 'none';
-    $('playBtn').disabled = false;
-    $('playBtn').textContent = '▶ Показати ще раз';
-  }
+  ledOff();
+  headReset();
+  nextBtn.style.display = 'none';
+  $('playBtn').disabled = false;
+  $('playBtn').textContent = '▶ Показати ще раз';
 }
 
 let resumeStop = null;   // розбудити очікування кнопки при скасуванні
