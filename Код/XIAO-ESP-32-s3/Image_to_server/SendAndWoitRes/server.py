@@ -312,7 +312,7 @@ def _seq_parts(nums, color="G", gap_ms=None):
     """Ряд номерів: кожна цифра окремо, між сусідніми цифрами — межа 450 мс.
 
     gap_ms — необов'язкова довша межа (використовується у множинній
-    відповіді, де номери розділені 850 мс, див. LED_MULTI_GAP_MS).
+    відповіді, де номери розділені 1000 мс, див. LED_MULTI_BETWEEN_MS).
     """
     parts = []
     gap = LED_GROUP_GAP_MS if gap_ms is None else gap_ms
@@ -393,7 +393,7 @@ def _build_parts(kind, data, color):
         # ('seq', ...) навіть для «1 4» — тому повільний ритм визначає НЕ
         # тип ключа, а сама множина: більше одного номера = множинна відповідь.
         multi = len(data) > 1
-        gap = LED_MULTI_GAP_MS if multi else None
+        gap = LED_MULTI_BETWEEN_MS if multi else None
         return _seq_parts([x for x in toks if x.isdigit()], color, gap_ms=gap)
     if kind == "pairs":
         return _pair_parts([(int(a), int(b)) for a, b in data], color)
