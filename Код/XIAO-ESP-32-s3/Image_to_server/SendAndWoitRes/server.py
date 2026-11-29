@@ -127,10 +127,16 @@ SINGLE_ANSWER_PREFIX = "[ОДНА] "
 # ПЕРЕД КОЖНОЮ ВІДПОВІДДЮ — «шапка»: 2 короткі сині спалахи = «слухай».
 # ПОСЛЕ — 1 короткий синій = «кінець».
 # ===========================================================================
-LED_DIGIT_MS      = 260    # довгий спалах = 1 цифра
-LED_DIGIT_GAP     = 180    # пауза між спалахами ОДНОГО числа
-LED_GROUP_GAP_MS  = 450    # між номерами «1  4  5»
-LED_DECIMAL_GAP_MS = 1000  # десяткова крапка «25.5»
+# ПОВІЛЬНІШЕ, НІЖ РАНІШЕ (2026-11-29).
+# Користувач розбирає це в стресі, на реальному іспиті. Запас: людина
+# тримає в робочій пам'яті 4–5 предметів, і кожен «зайвий» спалах треба
+# ще встигнути відняти від 260 мс. 260/180 читались «швидко-швидко» —
+# особливо в числовій відповіді, де 25.5 = 2 + 5 + крапка + 5, тобто
+# дев'ять спалахів у двох серіях.
+LED_DIGIT_MS      = 340    # довгий спалах = 1 цифра (було 260)
+LED_DIGIT_GAP     = 250    # пауза між спалахами ОДНОГО числа (було 180)
+LED_GROUP_GAP_MS  = 600    # між цифрами числа / номерами «1  4  5» (було 450)
+LED_DECIMAL_GAP_MS = 1000  # ЙДЕ ПЕРЕД червоним, а не сама по собі
 LED_PAIR_GAP_MS   = 1600   # початок нової пари «1-3  2-1»
 # Паузи ДЛЯ МНОЖИННОЇ відповіді («1 4 5» — кілька правильних варіантів).
 # Той самий набір номерів, але помітно повільніше: у множинному виборі легко
@@ -143,10 +149,20 @@ LED_HEAD_GAP_MS   = 160
 LED_SESSION_MS    = 450    # пауза після шапки
 LED_LONG_MS       = 900    # довге світло для відмови
 
+# РОЗДІЛЬНИК ДЕСЯТКОВОЇ КРАПКИ — один короткий ЧЕРВОНИЙ спалах.
+# Раніше крапка була просто паузою 1000 мс, і на екрані вона нічим не
+# відрізнялась від «закінчився один номер, почався наступний» (там теж
+# пауза) або від звичайної паузи перед наступною серією. Око не мало
+# жодної ознаки, що це ДРОБОВА межа. Колір — це і є ознака: зелений
+# завжди цифра, червоний — «тут крапка».
+LED_DOT_COLOR     = "R"
+LED_DOT_ON_MS     = 300    # сам спалах червоного
+LED_DOT_GAP_MS    = 500    # пауза після роздільника
+
 # пам'ять: скільки разів поспіль сервер прислав той самий скрипт.
 # ESP відтворює, але дрібні 3-кратні повтори тільки заплутують:
 # ми показуємо кожен скрипт РІВНО ОДИН РАЗ за відповідь.
-MAX_LED_STEPS = 20          # ліміт кроків у прошивці ESP (LED_MAX_STEPS)
+MAX_LED_STEPS = 12          # ліміт кроків у прошивці ESP (LED_MAX_STEPS)
 MAX_COUNTED_ANSWERS = 5     # залишено для сумісності (не використовується основною логікою)
 
 
@@ -324,15 +340,33 @@ def _seq_parts(nums, color="G", gap_ms=None):
     return parts
 
 
+def _dot_marker() -> str:
+    """Роздільник ДЕСЯТКОВОЇ КРАПКИ: один короткий ЧЕРВОНИЙ спалах.
+
+    Свідомо НЕ пауза: паузою крапку не відрізнити ні від межі між цифрами,
+    ні від межі між номерами — скрізь тиша. Колір розв'язує це однозначно:
+    зелений = цифра, червоний = «ось тут дріб».
+    """
+    return "LED:%s:ON:%d" % (LED_DOT_COLOR, LED_DOT_ON_MS)
+
+
 def _number_parts(text: str, color="G"):
-    """Число: цифри підряд, межа 450, крапка 1000, нуль — мовчазна такта 900."""
+    """Число: цифри спалахами, крапка — ЧЕРВОНИЙ спалах, нуль — тиша.
+
+    Червоний роздільник не перефарбовується разом із рештою скрипта: він
+    мусить лишитись червоним і тоді, коли вся відповідь блакитна
+    (не підтверджена). Тому однаковий скріпт для G і C.
+    """
     parts = []
     prev_gap = False
     started = False
     for ch in text:
         if ch == ".":
             if started:
-                parts.append(_gap_ms(LED_DECIMAL_GAP_MS))
+                # пауза → червоний → пауза: колір не зливається з межею
+                parts.append(_gap_ms(LED_DIGIT_GAP))
+                parts.append(_dot_marker())
+                parts.append(_gap_ms(LED_DOT_GAP_MS))
                 prev_gap = True
             continue
         if not ch.isdigit():
@@ -352,7 +386,12 @@ def _number_parts(text: str, color="G"):
         parts.append(_digit_part(d, color))
         prev_gap = False
         started = True
-        prev_gap = False
+    # прибрати крапку в кінці («25.» → «25»), бо червоний спалах без
+    # дробу тільки заплутає
+    while parts and parts[-1].startswith("LED:%s:ON" % LED_DOT_COLOR):
+        parts.pop()
+        if parts and parts[-1].startswith("LED:W:ON"):
+            parts.pop()
     return parts
 
 
@@ -402,6 +441,18 @@ def _build_parts(kind, data, color):
     return []
 
 
+def _near_dot(steps, i: int) -> bool:
+    """Чи межує пауза steps[i] з ЧЕРВОНИМ роздільником крапки.
+
+    Таку паузу зливати не можна: вона відділяє червоне світло від цифри,
+    а без неї червоне гасне в тому ж кадрі, що й сусідня цифра.
+    """
+    for k in (i - 1, i + 1):
+        if 0 <= k < len(steps) and steps[k].startswith("LED:%s:" % LED_DOT_COLOR):
+            return True
+    return False
+
+
 def _fit(*parts) -> str:
     """Складає кроки і, якщо їх більше LED_MAX_STEPS, об'єднує паузи між собою.
 
@@ -422,21 +473,31 @@ def _fit(*parts) -> str:
         for i in range(len(steps)):
             if not steps[i].startswith("LED:W:ON:"):
                 continue
+            if _near_dot(steps, i):
+                continue
             cur = int(steps[i].split(":")[3])
             # сусідня пауза — ліворуч або праворуч; між двома паузами
             # стоїть спалах, пауза-пауза трапляється лише після склеювання
             # ЛІВОРОЧ ЗАВЖДИ: пауза перед спалахом — це МЕЖА МІЖ ЦИФРАМИ,
             # тож прибирати її зі спалахом безпечно; праворуч спалах може
             # закривати цифру (пауза, спалах, пауза = «число перед крапкою»)
-            for cand in (i - 1,):
-                if not (0 <= cand < len(steps)):
-                    continue
-                if not steps[cand].startswith("LED:W:ON:"):
-                    continue
-                key = (cur, i)
-                if best is None or key < best[0]:
-                    best = (key, i, cand)
-                break
+            # ВИНЯТОК: перед червоним роздільником пауза необхідна — інакше
+            # червоне світло прилипає до лівої цифри («2», «5» → «25»).
+            cand = i - 1
+            if not (0 <= cand < len(steps)):
+                continue
+            if not steps[cand].startswith("LED:W:ON:"):
+                continue
+            if _near_dot(steps, cand):
+                continue
+            # ЧЕРВОНИЙ роздільник не можна приклеїти до цифри: без паузи
+            # між ними червоне гасне в тому ж миттєвому кадрі, що й цифра
+            nxt = steps[i + 1] if i + 1 < len(steps) else ""
+            if nxt.startswith("LED:%s:" % LED_DOT_COLOR):
+                continue
+            key = (cur, i)
+            if best is None or key < best[0]:
+                best = (key, i, cand)
         if best is None:
             # сусідніх пауз немає: короткий спалах, що стоїть між двома
             # паузами, МОЖНА прибрати — інакше три паузи поспіль не
@@ -447,11 +508,28 @@ def _fit(*parts) -> str:
                 if not (steps[i - 1].startswith("LED:W:ON:")
                         and steps[i + 1].startswith("LED:W:ON:")):
                     continue
+                if _near_dot(steps, i):
+                    continue
                 key = (int(steps[i - 1].split(":")[3]), i)
                 if best is None or key < best[0]:
                     best = (key, i, -1)
         if best is None:
-            break                      # лишились самі спалахи — далі не вийде
+            # ОСТАННІЙ РІВЕНЬ: дві паузи навколо червоного роздільника
+            # зливаються в ОДНУ (пауза → червоний → пауза == пауза → червоний).
+            # Смисл крапки лишається: колір, а не тривалість, каже «дріб».
+            for i in range(1, len(steps) - 1):
+                if not steps[i - 1].startswith("LED:W:ON:"):
+                    continue
+                if not steps[i + 1].startswith("LED:W:ON:"):
+                    continue
+                if not steps[i].startswith("LED:%s:" % LED_DOT_COLOR):
+                    continue
+                steps[i - 1:i + 2] = [steps[i]]
+                best = ((), i, -1)
+                break
+            if best is None:
+                break                  # лишились самі спалахи — далі не вийде
+            continue
         _, i, j = best
         if j < 0:                      # варіант «викинути спалах між паузами»
             a = int(steps[i - 1].split(":")[3])
