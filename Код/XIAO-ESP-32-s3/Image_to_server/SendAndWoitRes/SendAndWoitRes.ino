@@ -371,42 +371,134 @@ int parse_led_script(const String& text) {
 }
 
 // --- Відтворення ---
+// Затримка, яка годує watchdog (анімація може тривати секунди)
+void led_delay(uint32_t ms) {
+  unsigned long t0 = millis();
+  while (millis() - t0 < ms) {
+    feed_wdt();
+    lastActivityMs = millis();
+    delay(5);
+  }
+}
+
 void led_play(const LedStep& st) {
   switch (st.mode) {
     case AM_ON:
       set_brightness(st.r, st.g, st.b);
-      delay(st.ms);
+      led_delay(st.ms);
       break;
 
     case AM_BLINK: {
       // <мс> = повний період: половина світла, половина темряви
       uint32_t half = st.ms / 2;
       if (half < LED_MS_MIN / 2) half = LED_MS_MIN / 2;
-      set_brightness(st.r, st.g, st.b); delay(half);
-      set_brightness(0, 0, 0);          delay(half);
+      set_brightness(st.r, st.g, st.b); led_delay(half);
+      set_brightness(0, 0, 0);          led_delay(half);
       break;
     }
 
     case AM_SPARK:
       for (uint16_t k = 0; k < st.reps; k++) {
-        set_brightness(st.r, st.g, st.b); delay(st.ms);
-        set_brightness(0, 0, 0);          delay(st.gap);
+        set_brightness(st.r, st.g, st.b); led_delay(st.ms);
+        set_brightness(0, 0, 0);          led_delay(st.gap);
       }
       break;
   }
   set_brightness(0, 0, 0);
 }
 
-void led_play_anim() {
+// ---------------------------------------------------------------------------
+// Відтворення сигналу з ручним керуванням темпом.
+// Довга пауза між числами (W:ON від LED_PAUSE_STOP_MS і довше) — це СТОП:
+// сигнал гасить діод і чекає кнопку.
+//   • 1 натискання  -> продовжити з того самого місця;
+//   • 2 натискання  -> відтворити з початку;
+//   • 10 с без дій  -> сам продовжує (щоб не застрягти назавжди).
+// ---------------------------------------------------------------------------
+const uint32_t LED_PAUSE_STOP_MS = 900;    // пауза-роздільник чисел (у скрипті 1000)
+const uint32_t LED_RESUME_IDLE_MS = 10000; // автопродовження, якщо не натиснули
+const uint32_t LED_DBL_MS = 400;           // два натискання в цьому вікні = «спочатку»
+const uint32_t LED_DBL_AFTER_MS = 700;     // після 1-го кліку чекаємо 2-й
+
+// Чекає натискання кнопки-пробудження (вона на GND, активна LOW).
+// Повертає: 1 = одне натискання, 2 = подвійне, 0 = таймаут.
+// Сам по собі не засинає і цикл не блокує назавжди — таймаут 10 с.
+uint8_t led_wait_press() {
+  set_brightness(0, 0, 0);
+  Serial.println("[LED] pause -> press 1x = next, 2x = replay");
+  unsigned long t0 = millis();
+  bool pressed = false;
+  unsigned long pressStart = 0;
+  unsigned long firstPressAt = 0;
+  bool haveFirst = false;
+
+  while (millis() - t0 < LED_RESUME_IDLE_MS) {
+    feed_wdt();
+    lastActivityMs = millis();
+    bool low = (digitalRead(WAKEUP_PIN) == LOW);
+
+    if (low && !pressed) {                     // натиснули
+      delay(DEBOUNCE_MS);
+      low = (digitalRead(WAKEUP_PIN) == LOW);
+      if (low) {
+        pressed = true;
+        pressStart = millis();
+      }
+      continue;
+    }
+    if (!low && pressed) {                     // відпустили = клік
+      if (millis() - pressStart >= 20) {
+        if (!haveFirst) {
+          haveFirst = true;
+          firstPressAt = millis();
+        } else if (millis() - firstPressAt <= LED_DBL_MS) {
+          Serial.println("[LED] double press -> replay");
+          delay(30);
+          return 2;
+        }
+      }
+      pressed = false;
+      continue;
+    }
+    // Перший клік уже був — чекаємо, чи не буде другого
+    if (haveFirst && !pressed && millis() - firstPressAt > LED_DBL_AFTER_MS) {
+      Serial.println("[LED] press -> next");
+      delay(30);
+      return 1;
+    }
+    led_delay(5);
+  }
+  Serial.println("[LED] idle timeout -> next");
+  return 1;
+}
+
+// Відтворює сигнал з зупинками на довгих паузах. Повертає true, якщо
+// користувач попросив «з початку» (тоді в loop() перезапускаємо).
+bool led_play_anim() {
   Serial.printf("[LED] playing %d step(s)\n", animLen);
   for (int i = 0; i < animLen; i++) {
-    led_play(anim[i]);
+    const LedStep& st = anim[i];
+    bool longPause = (st.mode == AM_ON && st.r == 0 && st.g == 0 && st.b == 0 &&
+                      st.ms >= LED_PAUSE_STOP_MS);
+    if (longPause) {
+      // Діод гасимо ДО паузи і стоїмо, поки не натиснуть
+      set_brightness(0, 0, 0);
+      uint8_t act = led_wait_press();
+      if (act == 2) {
+        set_brightness(0, 0, 0);
+        Serial.println("[LED] restart");
+        return true;
+      }
+      continue;                               // продовжуємо з наступного кроку
+    }
+    led_play(st);
     // Годуємо watchdog і тримаємо таймер простою живим, поки триває анімація
     feed_wdt();
     lastActivityMs = millis();
   }
   set_brightness(0, 0, 0);
   Serial.println("[LED] done");
+  return false;
 }
 
 
@@ -620,7 +712,13 @@ void loop() {
       // Якщо сервер прислав алгоритм блимання — відтворюємо його
       if (server_pending_anim) {
         server_pending_anim = false;
-        led_play_anim();
+        while (led_play_anim()) {             // подвійне натискання = з початку
+          feed_wdt();
+        }
+        // Останнє натискання під час сигналу не має летіти в loop() як «ще фото»
+        btnLastRaw = (digitalRead(WAKEUP_PIN) == LOW);
+        btnStable = btnLastRaw;
+        btnRawChangeMs = millis();
         Serial.println("[LED] animation finished");
       }
     }
