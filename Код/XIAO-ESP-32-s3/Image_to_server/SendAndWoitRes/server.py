@@ -140,6 +140,10 @@ LED_DIGIT_GAP     = 250    # пауза між спалахами ОДНОГО �
 LED_GROUP_GAP_MS  = 600    # між цифрами числа / номерами «1  4  5» (було 450)
 LED_DECIMAL_GAP_MS = 1000  # ЙДЕ ПЕРЕД червоним, а не сама по собі
 LED_PAIR_GAP_MS   = 1600   # початок нової пари «1-3  2-1»
+# Пауза між ДВОМА ВАРІАНТАМИ (картинка 1 і картинка 2) — тут плата зупиняє
+# сигнал і чекає натискання. Для звичайного числа межа = 1600, тож один
+# варіант лишається одним сплеском, а два — двома з паузою та СТОПом.
+LED_OPTION_GAP_MS = 2000   # між варіантами (не плутати з 1000 між номерами)
 # Паузи ДЛЯ МНОЖИННОЇ відповіді («1 4 5» — кілька правильних варіантів).
 # Той самий набір номерів, але помітно повільніше: у множинному виборі легко
 # загубити, де закінчився один номер і почався наступний, тому роздільники
@@ -648,7 +652,7 @@ def _fit(*parts) -> str:
     return ";".join(steps)
 
 
-def _multi_answer_script(nums, color="G") -> str:
+def _multi_answer_script(nums, color="G", between_ms=None) -> str:
     """Множинна відповідь (кілька правильних варіантів).
 
     Користувач так і сформулював: «блимати стільки разів, який номер
@@ -673,9 +677,10 @@ def _multi_answer_script(nums, color="G") -> str:
     if not nums:
         return ""
     parts = []
+    gap = LED_MULTI_BETWEEN_MS if between_ms is None else between_ms
     for i, n in enumerate(nums):
         if i:
-            parts.append(_gap_ms(LED_MULTI_BETWEEN_MS))
+            parts.append(_gap_ms(gap))
         # цифра N = N спалахів; n=0 — рідкісний випадок, покажемо паузою
         parts.extend(_seq_parts([n], color))
     return ";".join(parts)
@@ -749,6 +754,39 @@ def led_script_for(answer: str, confirmed: bool = True) -> str:
     if not body:
         return ""
     return _finish(body)
+
+
+def led_script_for_frames(answers) -> str:
+    """LED-скрипт для КІЛЬКОХ кадрів (по одному варіанту на кадр).
+
+    Плата робить два знімки однією кнопкою: перший — варіант 1, другий —
+    варіант 2. Тут вони йдуть послідовно, а між ними — пауза
+    LED_OPTION_GAP_MS (2000 мс). Для плати 2000 — це межа числа, тож
+    сигнал ЗУПИНЯЄТЬСЯ і чекає натискання перед другим варіантом.
+    Відмова на кадрі = цей варіант просто пропускаємо.
+    """
+    blocks = []                          # по одному блокові на кадр
+    for i, a in enumerate(answers):
+        if not a or a.startswith("!FAIL"):
+            app.logger.warning("frame %d refused/skipped: %s", i + 1, (a or "")[:60])
+            continue
+        key = answer_key(a)
+        kind, data = key[0], key[1]
+        multi = (kind in ("set", "seq") and isinstance(data, tuple)
+                 and len(data) > 1
+                 and all(str(x).isdigit() for x in data))
+        if multi:
+            block = _multi_answer_script(data, "G")
+        elif kind == "pairs":
+            order = _matching_to_order(data)
+            block = _multi_answer_script(order, "G") if order else ""
+        else:
+            block = _fit(*_build_parts(kind, data, "G"))
+        if block:
+            blocks.append(block)
+    if not blocks:
+        return ""
+    return _finish((";" + _gap_ms(LED_OPTION_GAP_MS) + ";").join(blocks))
 
 
 ANSWER_FAIL = "!"       # будь-яка відповідь, що починається з '!', = не розпізнано
@@ -1503,7 +1541,21 @@ def upload_and_analyze():
                 pass
 
     t0 = time.time()
-    answer = call_gemini(preprocess_image(best_data))
+    # ОДИН кадр — як було. ДВА і більше кадрів = «варіант 1 / варіант 2»:
+    # розпізнаємо кожен окремо, а в LED лишаємо між ними паузу-стоп, щоб
+    # користувач бачив варіанти по черзі й сам керував кнопкою.
+    if len(saved) <= 1:
+        answer = call_gemini(preprocess_image(best_data))
+    else:
+        answers = []
+        for i, (_, data) in enumerate(saved):
+            a = call_gemini(preprocess_image(data))
+            answers.append(a)
+            app.logger.info("frame %d answer: %s", i + 1, a[:40])
+        answer = answers[0]
+        script = led_script_for_frames(answers)
+        if script:
+            answer = answer + "\n" + script
     app.logger.info("upload frames=%d in %.1fs -> %s",
                     len(saved), time.time() - t0, answer[:80])
     return answer, 200

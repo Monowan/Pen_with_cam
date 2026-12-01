@@ -13,6 +13,11 @@ struct LedStep {
   uint32_t gap;          // SP: пауза між спалахами
   uint16_t reps;         // SP: кількість спалахів
 };
+// Старий скрипт сервера робив паузу як W:ON:1000 (білий!). Відтворювати це
+// насправді НЕ можна: плата засвітить червоний+зелений разом і застрягне
+// на 10 с (це ще й довга пауза-стоп). Тому під час розбору будь-який W:ON
+// перетворюємо на «гаснути й не чекати» — див. PAUSE_STEP_MS нижче.
+#define PAUSE_STEP_MS 0xFFFFFFFFUL
 
 // --- Wi-Fi ---
 const char* ssid = "WIFI-CONNECTION-4";
@@ -374,6 +379,18 @@ int parse_led_script(const String& text) {
 
     LedStep st;
     if (parse_step(tok, &st)) {
+      // Будь-який ON із білим (W) — це пауза, а не колір. Так робить сервер,
+      // і так його розуміє верстка: пауза = «нічого не світиться».
+      if (st.mode == AM_ON && st.r == 45 && st.g == 100 && st.b == 20) {
+        st.r = st.g = st.b = 0;
+        // Межа СТОП = 3000 мс. Сервер дає 160 (шапка) і 600 (між цифрами
+        // одного числа) — це просто темрява. 1600 (між парами), ланцюжки
+        // 1200+600=1800 і 2000+ = «відповідь скінчилась» -> тут і чекаємо
+        // кнопку. Так користувач точно отримує паузу перед кожним новим
+        // числом, а не весь сигнал за один раз.
+        st.gap = (st.ms >= 1600UL) ? st.ms : LED_MS_MIN;
+        st.ms  = PAUSE_STEP_MS;                        // маркер паузи
+      }
       anim[animLen++] = st;
     } else {
       Serial.printf("[LED] skipped token: %s\n", tok.c_str());
@@ -393,10 +410,20 @@ void led_delay(uint32_t ms) {
   }
 }
 
+// Під час відтворення завжди світиться РІВНО ОДИН колір: канали, яких
+// немає в кроці, примусово гасяться. Без цього зелений після червоного
+// лишався «залиплий» і два діоди горіли разом.
+static inline void off_others(uint8_t r, uint8_t g, uint8_t b) {
+  if (r == 0) set_led_ch(CH_R, 0);
+  if (g == 0) set_led_ch(CH_G, 0);
+  if (b == 0) set_led_ch(CH_B, 0);
+}
+
 void led_play(const LedStep& st) {
   switch (st.mode) {
     case AM_ON:
       set_brightness(st.r, st.g, st.b);
+      off_others(st.r, st.g, st.b);
       led_delay(st.ms);
       break;
 
@@ -404,14 +431,14 @@ void led_play(const LedStep& st) {
       // <мс> = повний період: половина світла, половина темряви
       uint32_t half = st.ms / 2;
       if (half < LED_MS_MIN / 2) half = LED_MS_MIN / 2;
-      set_brightness(st.r, st.g, st.b); led_delay(half);
+      set_brightness(st.r, st.g, st.b); off_others(st.r, st.g, st.b); led_delay(half);
       set_brightness(0, 0, 0);          led_delay(half);
       break;
     }
 
     case AM_SPARK:
       for (uint16_t k = 0; k < st.reps; k++) {
-        set_brightness(st.r, st.g, st.b); led_delay(st.ms);
+        set_brightness(st.r, st.g, st.b); off_others(st.r, st.g, st.b); led_delay(st.ms);
         set_brightness(0, 0, 0);          led_delay(st.gap);
       }
       break;
@@ -427,7 +454,11 @@ void led_play(const LedStep& st) {
 //   • 2 натискання  -> відтворити з початку;
 //   • 10 с без дій  -> сам продовжує (щоб не застрягти назавжди).
 // ---------------------------------------------------------------------------
-const uint32_t LED_PAUSE_STOP_MS = 900;    // пауза-роздільник чисел (у скрипті 1000)
+// Межа числової відповіді. Сервер розділяє ЧИСЛА паузою 1600 мс
+// (LED_PAIR_GAP_MS), цифри всередині числа — 600 мс, шапку — 160 мс,
+// варіанти множинної відповіді — 1000 мс (звичайне «число» там уже пауза).
+// тому 1600+ у темряві = «число скінчилось» -> чекаємо натискання.
+const uint32_t LED_PAUSE_STOP_MS = 1600;
 const uint32_t LED_RESUME_IDLE_MS = 10000; // автопродовження, якщо не натиснули
 const uint32_t LED_DBL_MS = 400;           // два натискання в цьому вікні = «спочатку»
 const uint32_t LED_DBL_AFTER_MS = 700;     // після 1-го кліку чекаємо 2-й
@@ -490,19 +521,29 @@ bool led_play_anim() {
   Serial.printf("[LED] playing %d step(s)\n", animLen);
   for (int i = 0; i < animLen; i++) {
     const LedStep& st = anim[i];
-    bool longPause = (st.mode == AM_ON && st.r == 0 && st.g == 0 && st.b == 0 &&
-                      st.ms >= LED_PAUSE_STOP_MS);
-    if (longPause) {
-      // Діод гасимо ДО паузи і стоїмо, поки не натиснуть
-      set_brightness(0, 0, 0);
-      uint8_t act = led_wait_press();
-      if (act == 2) {
-        set_brightness(0, 0, 0);
-        Serial.println("[LED] restart");
-        return true;
+
+    if (st.mode == AM_ON && st.ms == PAUSE_STEP_MS) {
+      // МЕЖА ЧИСЛА. Сервер дає 160 (шапка), 600 (між цифрами одного числа),
+      // 1000 (між варіантами) і 1600 (перед новим числом). Тому:
+      //   hold < 1600 -> просто темрява (шапка, між цифрами, між варіантами);
+      //   hold >= 1600 -> СТОП і чекаємо кнопку (перед наступним числом).
+      // У множинній відповіді («1 4 5») числа розділені 1000, тож там
+      // стопів немає — це одна серія варіантів, її й показуємо цілком.
+      set_brightness(0, 0, 0);            // пауза = темрява, а не біле світло
+      uint32_t hold = (st.gap == LED_MS_MIN) ? 0 : st.gap;
+      if (hold >= LED_PAUSE_STOP_MS) {
+        uint8_t act = led_wait_press();   // 1 = далі, 2 = з початку
+        if (act == 2) {
+          set_brightness(0, 0, 0);
+          Serial.println("[LED] restart");
+          return true;
+        }
+        continue;                         // натиснули -> йдемо до наступного числа
       }
-      continue;                               // продовжуємо з наступного кроку
+      led_delay(hold);
+      continue;
     }
+
     led_play(st);
     // Годуємо watchdog і тримаємо таймер простою живим, поки триває анімація
     feed_wdt();
@@ -702,7 +743,9 @@ bool wifi_ensure() {
 // Після переходу на UXGA 1600x1200 + fb_count = 2 у PSRAM тримати 3 кадри
 // одночасно замало місця, тому за одне натискання робимо ОДИН кадр
 // і його ж відправляємо: серверу цього достатньо.
-const int           SHOT_COUNT = 1;
+// ДВА кадри = варіант 1 і варіант 2 (сервер розпізнає кожен окремо й
+// ставить між ними паузу-стоп у LED). Один кадр = одне завдання.
+const int           SHOT_COUNT = 2;
 const unsigned long SHOT_GAP_MS = 70UL;      // мс між кадрами (ледь помітна пауза)
 
 // Один повний цикл: (Wi-Fi вже є) -> фото -> upload.
