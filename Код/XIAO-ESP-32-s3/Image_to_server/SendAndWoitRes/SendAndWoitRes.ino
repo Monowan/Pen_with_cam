@@ -19,9 +19,21 @@ const char* ssid = "WIFI-CONNECTION-4";
 const char* password = "ur4lwmur4lwm";
 
 // --- Сервер ---
-const char* serverHost = "192.168.141.2";
+// Адресу сервера НЕ зашиваємо: телефон-точка доступу після перезапуску
+// видає іншу підмережу, тому плата визначає адресу сама:
+//   1) UDP-запит "PTB?" на broadcast:5001 -> сервер відповідає "IP ПОРТ";
+//   2) якщо ніхто не відповів — GET http://<шлюз>/discover;
+//   3) якщо й це не вийшло — остання знайдена адреса (з NVS) або запасна.
+const char* SERVER_FALLBACK_HOST = "192.168.141.2";   // крайній випадок
 const uint16_t serverPort = 5000;
 const char* serverPath = "/upload";
+const char* discoverPath = "/discover";
+const uint16_t DISCOVER_UDP_PORT = 5001;
+const uint16_t DISCOVER_HTTP_PORT = 80;
+
+char     serverHost[40] = "192.168.141.2";  // поточна (робоча) адреса сервера
+uint16_t serverPortCur = serverPort;
+bool     serverKnown = false;               // адресу вже підтверджено в цій мережі
 
 // --- XIAO ESP32S3 Sense Pins ---
 #define PWDN_GPIO_NUM     -1
@@ -503,6 +515,164 @@ bool led_play_anim() {
 
 
 
+// --- Автопошук адреси сервера ----------------------------------------------
+// Зберігаємо робочу адресу в NVS, щоб наступного разу спробувати її першою.
+#include <Preferences.h>
+#include <WiFiUdp.h>
+
+static void server_addr_save() {
+  Preferences p;
+  if (p.begin("ptb", false)) {
+    p.putString("host", serverHost);
+    p.putUShort("port", serverPortCur);
+    p.end();
+  }
+}
+
+static void server_addr_load() {
+  Preferences p;
+  if (p.begin("ptb", true)) {
+    String h = p.getString("host", "");
+    unsigned short pt = p.getUShort("port", serverPort);
+    p.end();
+    if (h.length() >= 7 && h.length() < sizeof(serverHost)) {
+      strncpy(serverHost, h.c_str(), sizeof(serverHost) - 1);
+      serverHost[sizeof(serverHost) - 1] = 0;
+      serverPortCur = pt ? pt : serverPort;
+      Serial.printf("[AUTO] last known server: %s:%u\n", serverHost, serverPortCur);
+    }
+  }
+}
+
+static void server_addr_set(const char* ip, uint16_t port) {
+  if (!ip || !*ip) return;
+  if (strncmp(serverHost, ip, sizeof(serverHost)) != 0 || serverPortCur != port) {
+    Serial.printf("[AUTO] server found: %s:%u\n", ip, port);
+  }
+  strncpy(serverHost, ip, sizeof(serverHost) - 1);
+  serverHost[sizeof(serverHost) - 1] = 0;
+  serverPortCur = port ? port : serverPort;
+  serverKnown = true;
+  server_addr_save();
+}
+
+// Швидка перевірка «там справді наш сервер?» — TCP-коннект із коротким таймаутом.
+static bool tcp_probe(const char* ip, uint16_t port, uint32_t timeoutMs) {
+  WiFiClient c;
+  c.setTimeout(timeoutMs);
+  bool ok = c.connect(ip, port, timeoutMs);
+  c.stop();
+  return ok;
+}
+
+// 1) UDP broadcast-пошук. Сервер у відповідь шле "IP ПОРТ".
+static bool server_discover_udp() {
+  WiFiUDP udp;
+  if (!udp.begin(0)) {
+    Serial.println("[AUTO] udp begin failed");
+    return false;
+  }
+  // Широкомовні адреси: загальний broadcast і обчислений для нашої підмережі
+  IPAddress bc_a = WiFi.broadcastIP();                    // e.g. 192.168.43.255
+  IPAddress ip   = WiFi.localIP();
+  IPAddress mask = WiFi.subnetMask();
+  IPAddress bc_b;
+  for (int i = 0; i < 4; i++) bc_b[i] = (uint8_t)(ip[i] | (uint8_t)~mask[i]);
+
+  const char* msg = "PTB?";
+  for (int round = 0; round < 3; round++) {
+    for (int t = 0; t < 2; t++) {
+      udp.beginPacket(t ? bc_b : bc_a, DISCOVER_UDP_PORT);
+      udp.write((const uint8_t*)msg, strlen(msg));
+      udp.endPacket();
+    }
+    uint32_t waitUntil = millis() + 600;
+    while ((int32_t)(millis() - waitUntil) < 0) {
+      int sz = udp.parsePacket();
+      if (sz > 0) {
+        char buf[48];
+        int n = udp.read(buf, sizeof(buf) - 1);
+        if (n > 0) {
+          buf[n] = 0;
+          char ipbuf[32] = {0};
+          unsigned pt = serverPort;
+          if (sscanf(buf, "%31s %u", ipbuf, &pt) >= 1) {
+            udp.stop();
+            server_addr_set(ipbuf, (uint16_t)pt);
+            return true;
+          }
+        }
+      }
+      delay(5);
+    }
+  }
+  udp.stop();
+  return false;
+}
+
+// 2) HTTP-пошук через шлюз (тут він же — точка доступу телефона).
+static bool server_discover_http() {
+  IPAddress gw = WiFi.gatewayIP();
+  if ((uint32_t)gw == 0) return false;
+  WiFiClient c;
+  c.setTimeout(1200);
+  if (!c.connect(gw, DISCOVER_HTTP_PORT, 1200)) return false;
+  c.printf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+           discoverPath, gw.toString().c_str());
+  String resp;
+  uint32_t deadline = millis() + 1500;
+  while ((int32_t)(millis() - deadline) < 0) {
+    while (c.available()) {
+      resp += (char)c.read();
+      if (resp.length() > 512) break;
+    }
+    if (!c.connected() && !c.available()) break;
+    delay(5);
+  }
+  c.stop();
+  int he = resp.indexOf("\r\n\r\n");
+  if (he < 0) return false;
+  String body = resp.substring(he + 4);
+  body.trim();
+  char ipbuf[32] = {0};
+  unsigned pt = serverPort;
+  if (sscanf(body.c_str(), "%31s %u", ipbuf, &pt) >= 1 &&
+      strchr(ipbuf, '.') != nullptr) {
+    server_addr_set(ipbuf, (uint16_t)pt);
+    return true;
+  }
+  return false;
+}
+
+// Знайти сервер у поточній мережі. Повертає true, якщо адреса відома й жива.
+bool server_ensure() {
+  // а) остання відома адреса ще жива — нічого не шукаємо
+  if (serverKnown && tcp_probe(serverHost, serverPortCur, 400)) return true;
+
+  // б) UDP broadcast
+  if (server_discover_udp() && tcp_probe(serverHost, serverPortCur, 800)) return true;
+
+  // в) HTTP через шлюз
+  if (server_discover_http() && tcp_probe(serverHost, serverPortCur, 800)) return true;
+
+  // г) ворінь той самий, що телефон, — часто там і сервер
+  IPAddress gw = WiFi.gatewayIP();
+  if ((uint32_t)gw != 0 &&
+      tcp_probe(gw.toString().c_str(), serverPort, 500)) {
+    server_addr_set(gw.toString().c_str(), serverPort);
+    return true;
+  }
+
+  // д) крайній випадок — запасна адреса з коду
+  if (tcp_probe(SERVER_FALLBACK_HOST, serverPort, 500)) {
+    server_addr_set(SERVER_FALLBACK_HOST, serverPort);
+    return true;
+  }
+
+  Serial.println("[AUTO] server not found in this network");
+  return false;
+}
+
 // Wi-Fi під'єднується один раз і тримається до глибокого сну.
 bool wifi_ensure() {
   if (WiFi.status() == WL_CONNECTED) return true;
@@ -521,7 +691,10 @@ bool wifi_ensure() {
     Serial.println("\nWiFi connection failed! (retry next press)");
     return false;
   }
-  Serial.printf("\nWiFi connected! IP: %s\n", WiFi.localIP().toString().c_str());
+  Serial.printf("\nWiFi connected! IP: %s, gw %s\n",
+                WiFi.localIP().toString().c_str(),
+                WiFi.gatewayIP().toString().c_str());
+  server_ensure();
   return true;
 }
 
@@ -597,12 +770,22 @@ bool do_capture_cycle() {
   size_t tailLen = boundary.length() + 6;
   bodyLen += tailLen;
 
-  Serial.printf("Connecting to server %s:%d...\n", serverHost, serverPort);
-  if (!client.connect(serverHost, serverPort)) {
+  // Якщо адреса застаріла (телефон видав нову підмережу) — шукаємо заново.
+  // Другий шанс перед відправкою: іноді Wi-Fi щойно піднявся.
+  if (!tcp_probe(serverHost, serverPortCur, 400)) {
+    serverKnown = false;
+    server_ensure();
+    delay(200);
+    if (!tcp_probe(serverHost, serverPortCur, 600)) server_ensure();
+  }
+  Serial.printf("[AUTO] using %s:%u\n", serverHost, serverPortCur);
+
+  Serial.printf("Connecting to server %s:%u...\n", serverHost, serverPortCur);
+  if (!client.connect(serverHost, serverPortCur)) {
     Serial.println("TCP connect failed!");
   } else {
     client.printf("POST %s HTTP/1.1\r\n", serverPath);
-    client.printf("Host: %s\r\n", serverHost);
+    client.printf("Host: %s:%u\r\n", serverHost, serverPortCur);
     client.printf("Content-Type: multipart/form-data; boundary=%s\r\n", boundary.c_str());
     client.printf("Content-Length: %zu\r\n", bodyLen);
     client.println("Connection: close");
@@ -680,7 +863,9 @@ void setup() {
   // коли навів ручку на завдання.
   blink_wakeup();
 
-  // Wi-Fi піднімаємо одразу після пробудження і тримаємо до глибокого сну
+  // Wi-Fi піднімаємо одразу після пробудження і тримаємо до глибокого сну.
+  // Адресу сервера беремо з NVS і підтверджуємо/перенаходимо в цій мережі.
+  server_addr_load();
   wifi_ensure();
 
   Serial.println("[BTN] awake, waiting for press to take a photo");
@@ -733,6 +918,20 @@ void loop() {
       lastRetry = now;
       Serial.println("[NET] WiFi lost -> reconnect");
       wifi_ensure();
+    }
+  }
+
+  // Адреса сервера могла протухнути (телефон перезавантажився за нас):
+  // раз на 20 с перевіряємо, чи він ще там, де ми думаємо.
+  if (WiFi.status() == WL_CONNECTED && (millis() - lastActivityMs) < IDLE_SLEEP_MS) {
+    static unsigned long lastSrvCheck = 0;
+    if (now - lastSrvCheck > 20000) {
+      lastSrvCheck = now;
+      if (!tcp_probe(serverHost, serverPortCur, 300)) {
+        Serial.println("[AUTO] server moved -> searching again");
+        serverKnown = false;
+        server_ensure();
+      }
     }
   }
 

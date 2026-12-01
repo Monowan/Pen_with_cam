@@ -17,10 +17,12 @@ import time
 import random
 import base64
 import json
+import socket
+import threading
 import urllib.request
 import urllib.error
 
-from flask import Flask, request
+from flask import Flask, request, Response
 
 # --- Залежності (Pillow — необов'язково) ---
 try:
@@ -182,18 +184,76 @@ def _gap_ms(ms: int) -> str:
     return "LED:W:ON:%d" % max(ms, 1)
 
 
-def _head() -> str:
-    """«Шапка» ВИМКНЕНА: сині спалахи перед відповіддю плутали з цифрами.
+def _finish(body: str) -> str:
+    """Одягає тіло в рамку (шапка + пауза, тіло, пауза + хвіст) і стежить,
+    щоб скрипт не перевищив LED_MAX_STEPS кроків прошивки.
 
-    Свідомо повертає порожній рядок, а не видаляє виклики: так лишається
-    одне місце, де це вмикається назад, якщо знадобиться.
+    Тіло не має починатися з паузи: нульова такта вже є тишею, і «пауза
+    після шапки» — теж тиша, тож вони зливаються в одну (див. _join).
     """
-    return ""
+    body = (body or "").lstrip(";")
+    out = _join(_head(), body, _tail())
+    while len(out.split(";")) > MAX_LED_STEPS:
+        trimmed = _trim_to_limit(out)
+        if trimmed == out:
+            break
+        out = trimmed
+    return out
+
+
+def _trim_to_limit(script: str) -> str:
+    """Остання страховка: скрипт НЕ може бути довшим за LED_MAX_STEPS кроків.
+
+    Коли тіло вже на межі, пауза-роздільник навколо рамки — єдине, чим
+    можна пожертвувати: довжина пауз смислу не несе, важлива їхня СУМА.
+    Пріоритет: (1) злити паузу «після шапки» з паузою тіла, (2) злити паузу
+    тіла з паузою «перед хвостом», (3) прибрати саму рамкову паузу.
+    """
+    is_pause = lambda x: x.startswith("LED:W:ON:")
+    steps = script.split(";")
+    while len(steps) > MAX_LED_STEPS:
+        done = False
+        # (1) пауза після шапки + перша пауза тіла
+        if (len(steps) > 3 and steps[0].startswith("LED:B:")
+                and is_pause(steps[1]) and is_pause(steps[2])):
+            steps[1:3] = ["LED:W:ON:%d" % min(
+                int(steps[1].split(":")[3]) + int(steps[2].split(":")[3]), 30000)]
+            done = True
+        # (2) остання пауза тіла + пауза перед хвостом
+        elif (len(steps) > 3 and steps[-1].startswith("LED:B:")
+              and is_pause(steps[-2]) and is_pause(steps[-3])):
+            steps[-3:-1] = ["LED:W:ON:%d" % min(
+                int(steps[-3].split(":")[3]) + int(steps[-2].split(":")[3]), 30000)]
+            done = True
+        # (3) пауза перед хвостом — вона лише відділяє рамку, тож її
+        #     прибираємо РАНІШЕ, ніж паузу після шапки
+        elif len(steps) > 2 and steps[-1].startswith("LED:B:") and is_pause(steps[-2]):
+            del steps[-2]
+            done = True
+        elif len(steps) > 2 and steps[0].startswith("LED:B:") and is_pause(steps[1]):
+            del steps[1]
+            done = True
+        if not done:
+            break
+    return ";".join(steps)
+
+
+def _head() -> str:
+    """«Шапка»: два короткі сині спалахи перед відповіддю.
+
+    Раніше її було вимкнено, бо вона зливалася з першою цифрою. Тепер між
+    нею й тілом стоїть пауза LED_HEAD_GAP_MS (див. _join), тож рамка
+    читається як окремий блок, а не як «ще одна цифра».
+    """
+    return "LED:B:SP:%d:%d:2" % (LED_HEAD_BLINK_MS, LED_HEAD_GAP_MS)
 
 
 def _tail() -> str:
-    """«Кінець» ВИМКНЕНИЙ з тієї ж причини, що й _head()."""
-    return ""
+    """«Хвіст»: один короткий синій спалах після відповіді.
+
+    Відділений від тіла тією ж паузою LED_HEAD_GAP_MS (див. _join).
+    """
+    return "LED:B:ON:%d" % LED_HEAD_BLINK_MS
 
 
 def _number_flashes(v: int) -> str:
@@ -321,10 +381,31 @@ def _join(*parts) -> str:
         prev_is_pause = out[-1].startswith("LED:W:ON:")
         cur_is_pause = p.startswith("LED:W:ON:")
         if prev_is_pause and cur_is_pause:
+            # Дві паузи поспіль (типово «пауза після шапки» + «нульова такта»)
+            # зливаються в одну СУМАРНУ. Ставимо її ПІСЛЯ паузи-роздільника,
+            # інакше рамкова пауза 160 залипає перед хвостом, а не біля шапки.
             total = int(out[-1].split(":")[3]) + int(p.split(":")[3])
             out[-1] = "LED:W:ON:%d" % min(total, 30000)
-        else:
-            out.append(p)
+            continue
+        # СТИК ДО ШАПКИ / ВІД ХВОСТА. Сині блоки — це службова «рамка», а тіло
+        # відповіді — зміст. Без паузи останній синій спалах зливався з першою
+        # цифрою (LED:B:ON:120;LED:G:… іде суцільним потоком), і око не бачило,
+        # де рамка, а де відповідь. Пауза LED_HEAD_GAP_MS між ними розділяє.
+        if out[-1].startswith("LED:B:") and not p.startswith("LED:B:"):
+            out.append("LED:W:ON:%d" % LED_HEAD_GAP_MS)   # шапка → тіло
+            if cur_is_pause:
+                # тіло починається з пауз (нульова такта, потім ще щось):
+                # рамка + перша пауза = один суцільний проміжок тиші
+                toks = p.split(";")
+                total = LED_HEAD_GAP_MS + int(toks[0].split(":")[3])
+                out[-1] = "LED:W:ON:%d" % min(total, 30000)
+                for t in toks[1:]:
+                    if t:
+                        out.append(t)
+                continue
+        elif p.startswith("LED:B:") and not prev_is_pause:
+            out.append("LED:W:ON:%d" % LED_HEAD_GAP_MS)   # тіло → хвіст
+        out.append(p)
     return ";".join(out)
 
 
@@ -457,6 +538,16 @@ def _near_dot(steps, i: int) -> bool:
     return False
 
 
+def _body_limit() -> int:
+    """Скільки кроків лишається на ТІЛО відповіді.
+
+    Рамка (шапка + хвіст) теж складається з кроків: 2 короткі сині + хвіст =
+    3 КРОКИ (SP:…:2 — це один крок прошивки, він сам повторює спалах двічі).
+    Плюс дві паузи-роздільники навколо тіла.
+    """
+    return MAX_LED_STEPS - (2 + 1)
+
+
 def _fit(*parts) -> str:
     """Складає кроки і, якщо їх більше LED_MAX_STEPS, об'єднує паузи між собою.
 
@@ -469,7 +560,7 @@ def _fit(*parts) -> str:
         for x in (part or "").strip(";").split(";"):
             if x:
                 steps.append(x)
-    limit = MAX_LED_STEPS              # шапки й хвоста більше нема — весь ліміт на тіло
+    limit = _body_limit()          # місце понад рамку (шапка/хвіст + їхні паузи)
     while len(steps) > limit:
         # зливаємо найкоротшу паузу з сусідньою паузою: сума пауз не змінює
         # смислу, а коротка межа 450 втрачається найменш болісно
@@ -517,6 +608,16 @@ def _fit(*parts) -> str:
                 key = (int(steps[i - 1].split(":")[3]), i)
                 if best is None or key < best[0]:
                     best = (key, i, -1)
+        if best is None:
+            # ПАУЗА ПОРУЧ ІЗ ПАУЗОЮ: два спільні W:ON поспіль (типово після
+            # «межа числа» + «пауза перед крапкою») — просто одна пауза
+            # сумарної довжини. Нічого не втрачається, лишається на крок менше.
+            for i in range(len(steps) - 1):
+                if steps[i].startswith("LED:W:ON:") and steps[i + 1].startswith("LED:W:ON:"):
+                    steps[i:i + 2] = ["LED:W:ON:%d" % min(
+                        int(steps[i].split(":")[3]) + int(steps[i + 1].split(":")[3]), 30000)]
+                    best = ((), i, -1)
+                    break
         if best is None:
             # ОСТАННІЙ РІВЕНЬ: дві паузи навколо червоного роздільника
             # зливаються в ОДНУ (пауза → червоний → пауза == пауза → червоний).
@@ -635,19 +736,19 @@ def led_script_for(answer: str, confirmed: bool = True) -> str:
     multi = (kind in ("set", "seq") and isinstance(data, tuple) and len(data) > 1
              and all(str(x).isdigit() for x in data))
     if multi:
-        return _join(_head(), _multi_answer_script(data, color), _tail())
+        return _finish(_multi_answer_script(data, color))
 
     # ВІДПОВІДНІСТЬ: показуємо порядок варіантів у лівій колонці тим самим
     # ритмом, що й множинна відповідь («1-3 2-1 3-5 4-2» → «3 1 5 2»).
     if kind == "pairs":
         order = _matching_to_order(data)
         if order:
-            return _join(_head(), _multi_answer_script(order, color), _tail())
+            return _finish(_multi_answer_script(order, color))
 
     body = _fit(*_build_parts(kind, data, color))
     if not body:
         return ""
-    return _join(_head(), body, _tail())
+    return _finish(body)
 
 
 ANSWER_FAIL = "!"       # будь-яка відповідь, що починається з '!', = не розпізнано
@@ -668,6 +769,198 @@ PROMPT = (
 )
 
 app = Flask(__name__)
+
+
+def _udp_responder():
+    """UDP-маячок: слухає :5001 і відповідає платі адресою сервера.
+    Тут НЕ чіпаємо _all_ipv4() під час відповіді — на Android вона буває
+    повільною, і плата встигає відвалитися по таймауту. Список адрес
+    оновлює окремий фоново-кешований помічник."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # на macOS плата й тест на тій самій машині мають ділити порт
+    if hasattr(socket, "SO_REUSEPORT"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except Exception:
+            pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    except Exception:
+        pass
+    try:
+        sock.bind(("0.0.0.0", UDP_PORT))
+    except Exception as e:
+        app.logger.warning("udp bind :%d failed: %s", UDP_PORT, e)
+        return
+    app.logger.info("UDP discover beacon on :%d", UDP_PORT)
+    while True:
+        try:
+            data, peer = sock.recvfrom(64)
+        except Exception:
+            continue
+        if data.strip() != b"PTB?":
+            continue
+        # спершу — найдешевший спосіб: яка НАША адреса на шляху до плати
+        ip = own_ip_for_peer(peer[0])
+        if not ip or ip.startswith("127."):
+            pfx = ".".join(peer[0].split(".")[:3]) + "."
+            for a in _ip_cache.get():
+                if a.startswith(pfx) and not a.startswith("127."):
+                    ip = a
+                    break
+        if not ip:
+            ip = _ip_cache.get()[0] if _ip_cache.get() else None
+        if not ip:
+            continue
+        try:
+            sock.sendto(("%s %d" % (ip, LAN_PORT)).encode(), peer)
+            app.logger.info("udp discover %s -> %s", peer[0], ip)
+        except Exception:
+            pass
+
+
+class _IpCache(object):
+    """Адреси інтерфейсів, оновлюються у фоні (getifaddrs на Android повільний)."""
+    def __init__(self):
+        self._ips = []
+        self._lock = threading.Lock()
+
+    def get(self):
+        with self._lock:
+            return list(self._ips)
+
+    def _loop(self):
+        while True:
+            try:
+                ips = _all_ipv4_log()
+            except Exception:
+                ips = []
+            if ips:
+                with self._lock:
+                    self._ips = ips
+            import time as _t
+            _t.sleep(20)
+
+
+_ip_cache = _IpCache()
+
+
+def own_ip_for_peer(peer_ip):
+    """Яка НАША адреса в тому ж боці, що й peer_ip (без запуску трафіку)."""
+    try:
+        import socket
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sk.connect((peer_ip, 9))
+        ip = sk.getsockname()[0]
+        sk.close()
+        return ip
+    except Exception:
+        return _listen_ip()
+
+
+def _all_ipv4_log():
+    import time as _t
+    t0 = _t.time()
+    ips = _all_ipv4()
+    dt = (_t.time() - t0) * 1000.0
+    if dt > 50:
+        app.logger.info("ip scan took %.0f ms -> %s", dt, ips)
+    return ips
+
+
+def start_udp_responder():
+    threading.Thread(target=_udp_responder, name="udp-discover", daemon=True).start()
+    threading.Thread(target=_ip_cache._loop, name="ip-cache", daemon=True).start()
+
+
+# --- Автовиявлення адреси сервера платою -------------------------------------
+# Точка доступу телефона щоразу дає нову підмережу (192.168.x.x), а IP
+# плавати може після перезапуску. Тому плата НЕ зашиває адресу: вона
+# визначає її сама (розсилає UDP-запит на broadcast і бере адресу сервера,
+# звідки прийшла відповідь), а як запасний варіант — питає шлюз.
+# Тут лише одна функція: повідомити платі власну адресу в локальній мережі.
+LAN_PORT = 5000
+UDP_PORT = 5001   # UDP-маячок для автопошуку сервера платою
+
+
+def _listen_ip():
+    """Найправдоподібніша адреса сервера в локальній мережі (без 127.x)."""
+    for ip in _all_ipv4():
+        if not ip.startswith("127.") and not ip.startswith("169.254."):
+            return ip
+    return None
+
+
+def _all_ipv4():
+    """Усі IPv4-адреси інтерфейсів. На Android/Termux socket.if_nameindex()
+    недоступний, тому спершу пробуємо getifaddrs через ctypes, а якщо
+    не вийшло — звичайний трюк із UDP-сокетом (знає лише шлях до інтернету)."""
+    res = []
+    try:
+        import socket as _s
+        res = [a for a in (_s.gethostbyname_ex(_s.gethostname())[2] or [])]
+    except Exception:
+        res = []
+    try:
+        import ctypes
+        import ctypes.util
+        import struct
+        import socket as _s
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so")
+        # struct ifaddrs: next, name, flags, addr, netmask, ...
+        class _IfAddrs(ctypes.Structure):
+            pass
+        _IfAddrs._fields_ = [
+            ("ifa_next", ctypes.POINTER(_IfAddrs)),
+            ("ifa_name", ctypes.c_char_p),
+            ("ifa_flags", ctypes.c_uint),
+            ("ifa_addr", ctypes.c_void_p),
+            ("ifa_netmask", ctypes.c_void_p),
+            ("ifa_ifu", ctypes.c_void_p),
+            ("ifa_data", ctypes.c_void_p),
+        ]
+        ptr = ctypes.POINTER(_IfAddrs)()
+        if libc.getifaddrs(ctypes.byref(ptr)) == 0:
+            cur = ptr
+            while cur:
+                ifa = cur.contents
+                if ifa.ifa_addr:
+                    sa = ctypes.cast(ifa.ifa_addr, ctypes.POINTER(ctypes.c_uint16))
+                    family = sa.contents.value
+                    if family == _s.AF_INET:  # 2
+                        raw = ctypes.string_at(ifa.ifa_addr, 4)
+                        res.append(_s.inet_ntoa(raw))
+                cur = ifa.ifa_next
+            libc.freeifaddrs(ptr)
+    except Exception:
+        pass
+    if not any(not ip.startswith("127.") for ip in res):
+        try:
+            import socket as _s
+            sk = _s.socket(_s.AF_INET, _s.SOCK_DGRAM)
+            sk.settimeout(0.5)
+            sk.connect(("8.8.8.8", 80))
+            res.append(sk.getsockname()[0])
+            sk.close()
+        except Exception:
+            pass
+    # прибираємо дублікати, зберігаючи порядок
+    out = []
+    for ip in res:
+        if ip and ip not in out:
+            out.append(ip)
+    return out
+
+
+@app.route("/discover", methods=["GET"])
+def discover():
+    """Плата питає: «ти сервер? дай мені свою адресу в цій мережі».
+    Відповідь — plain text: одне число (порт) або 'IP ПОРТ'."""
+    ip = _listen_ip()
+    body = f"{ip} {LAN_PORT}" if ip else str(LAN_PORT)
+    app.logger.info("discover from %s -> %s", request.remote_addr, body)
+    return Response(body + "\n", mimetype="text/plain")
 
 # Без цього app.logger.info(...) тоне — видно лише WARNING і гірше.
 logging.basicConfig(
@@ -1240,5 +1533,9 @@ if __name__ == "__main__":
         print("[!] API-ключ не задано. Поклади його у api_key.txt поруч зі скриптом,")
         print("    у ~/.gemini_api_key або в змінну GEMINI_API_KEY.")
     print("[i] слухаю 0.0.0.0:5000")
+    print(f"[i] адреси в цій мережі: {', '.join(_all_ipv4()) or 'не знайдено'}")
+    print("[i] автопошук сервера: UDP :5001 (маячок) + GET /discover")
+    start_udp_responder()
+    print("[i] UDP-маячок слухає :5001")
     # Для локальної мережі з ручки: не включати reloader/debug
     app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)
