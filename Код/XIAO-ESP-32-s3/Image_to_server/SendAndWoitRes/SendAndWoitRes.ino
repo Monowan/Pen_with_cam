@@ -257,9 +257,14 @@ static const uint8_t  AE_WIN_AEW = 0x28;   // ліва межа вікна за�
 static const uint8_t  AE_WIN_AEB = 0x58;   // права межа вікна заміру
 static const uint8_t  AE_WIN_VV  = 0x00;   // молодші біти / вертикальні межі
 static const int      AE_LEVEL   = -2;     // цільова яскравість (-2..2; -2 = найтемніше)
-// Стеля витримки AEC (0..1200). Сенсор із AE_LEVEL -2 уже темніший за номінал;
-// 600 = половина діапазону. Пробуйте 400..500, якщо екран усе ще білий.
-static const int      AE_AEC_VALUE = 600;
+// РЕЖИМ РУЧНОЇ ВИТРИМКИ: автоекспозицію вимикаємо і тримаємо ЖОРСТКО малу
+// витримку. Це єдиний важіль, який реально прибирає «пів екрана в засвіті»:
+// вікно заміру й AE_LEVEL лише зсувають авто-ціль, а при білому екрані
+// сенсор усе одно вибирає найдовшу витримку.
+//   AE_MANUAL = true  -> AEC вимкнено, витримка = AE_AEC_VALUE (0..1200, менше = темніше)
+//   AE_MANUAL = false -> звичайна автоекспозиція з налаштуваннями нижче
+static const bool     AE_MANUAL  = true;
+static const int      AE_AEC_VALUE = 160;  // ручна витримка: сильно коротша за авто
 
 static void apply_ae_mode() {
   sensor_t *s = esp_camera_sensor_get();
@@ -277,15 +282,24 @@ static void apply_ae_mode() {
   }
 
   s->set_ae_level(s, AE_LEVEL);
-  // AE-рівень -2 — це мінімум, який дає сам сенсор. Щоб приглушити ще більше,
-  // стискаємо діапазон: коротша «стеля» витримки (AEC) не дає центру вигоряти.
-  s->set_aec_value(s, AE_AEC_VALUE);  // 0..1200, менше = коротша витримка
+  if (AE_MANUAL) {
+    // Ручна витримка: спершу ставимо значення, потім глушимо автоекспозицію
+    // (інакше AEC одразу перепише витримку своєю).
+    s->set_aec_value(s, AE_AEC_VALUE);
+    s->set_exposure_ctrl(s, 0);       // 0 = AEC вимкнено
+    s->set_gainceiling(s, GAINCEILING_2X);  // не витягувати яскравість підсиленням
+  } else {
+    // AE-рівень -2 — це мінімум, який дає сам сенсор. Щоб приглушити ще більше,
+    // стискаємо діапазон: коротша «стеля» витримки (AEC) не дає центру вигоряти.
+    s->set_aec_value(s, AE_AEC_VALUE);  // 0..1200, менше = коротша витримка
+  }
   s->set_reg(s, 0xFF, 0xFF, 0x01);   // банк сенсора
   s->set_reg(s, 0x24, 0xFF, AE_WIN_AEW);
   s->set_reg(s, 0x25, 0xFF, AE_WIN_AEB);
   s->set_reg(s, 0x26, 0xFF, AE_WIN_VV);
-  Serial.printf("[AE] center-weighted window 0x%02X..0x%02X, level %d\n",
-                AE_WIN_AEW, AE_WIN_AEB, AE_LEVEL);
+  Serial.printf("[AE] center-weighted 0x%02X..0x%02X, level %d, %s, exposure %d\n",
+                AE_WIN_AEW, AE_WIN_AEB, AE_LEVEL,
+                AE_MANUAL ? "MANUAL" : "AUTO", AE_AEC_VALUE);
 }
 
 // ===========================================================================
