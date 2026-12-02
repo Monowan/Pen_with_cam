@@ -256,7 +256,10 @@ static const bool     AE_CENTER_WEIGHTED = true;  // false = замір по в�
 static const uint8_t  AE_WIN_AEW = 0x28;   // ліва межа вікна заміру
 static const uint8_t  AE_WIN_AEB = 0x58;   // права межа вікна заміру
 static const uint8_t  AE_WIN_VV  = 0x00;   // молодші біти / вертикальні межі
-static const int      AE_LEVEL   = -1;     // цільова яскравість (-2..2)
+static const int      AE_LEVEL   = -2;     // цільова яскравість (-2..2; -2 = найтемніше)
+// Стеля витримки AEC (0..1200). Сенсор із AE_LEVEL -2 уже темніший за номінал;
+// 600 = половина діапазону. Пробуйте 400..500, якщо екран усе ще білий.
+static const int      AE_AEC_VALUE = 600;
 
 static void apply_ae_mode() {
   sensor_t *s = esp_camera_sensor_get();
@@ -274,6 +277,9 @@ static void apply_ae_mode() {
   }
 
   s->set_ae_level(s, AE_LEVEL);
+  // AE-рівень -2 — це мінімум, який дає сам сенсор. Щоб приглушити ще більше,
+  // стискаємо діапазон: коротша «стеля» витримки (AEC) не дає центру вигоряти.
+  s->set_aec_value(s, AE_AEC_VALUE);  // 0..1200, менше = коротша витримка
   s->set_reg(s, 0xFF, 0xFF, 0x01);   // банк сенсора
   s->set_reg(s, 0x24, 0xFF, AE_WIN_AEW);
   s->set_reg(s, 0x25, 0xFF, AE_WIN_AEB);
