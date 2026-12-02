@@ -266,6 +266,8 @@ bool server_pending_anim = false;     // знайдено валідний LED-�
 LedStep anim[LED_MAX_STEPS];
 int     animLen = 0;
 
+static void compute_bounds();   // визначено нижче (межі блоків, як у тренуванні)
+
 static int count_char(const String& s, char what) {
   int n = 0;
   for (int i = 0; i < (int)s.length(); i++) if (s[i] == what) n++;
@@ -362,8 +364,6 @@ static bool parse_step(String tok, LedStep* out) {
   if (out->gap > LED_MS_MAX) out->gap = LED_MS_MAX;
   return true;
 }
-
-static void compute_bounds();   // визначено нижче, потрібне вже в розборі
 
 // Парсер усього рядка -> anim[]. Повертає кількість кроків (0 = не той формат).
 int parse_led_script(const String& text) {
