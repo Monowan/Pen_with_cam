@@ -149,6 +149,18 @@ static void blink_wakeup() {
   }
 }
 
+// --- Сигнал "є зв'язок" ---
+// Один короткий СИНІЙ блимок одразу після підключення до Wi-Fi — щоб було
+// видно, що ручка в мережі, не чекаючи на сигнал відповіді. Білий тут не
+// годиться: білий = пауза в LED-скрипті, його легко сплутати.
+const unsigned long WIFI_BLINK_MS = 70UL;
+
+static void blink_wifi_ok() {
+  set_brightness(0, 0, 20);
+  delay(WIFI_BLINK_MS);
+  set_brightness(0, 0, 0);
+}
+
 // ===========================================================================
 // --- Таймер бездіяльності ---
 const unsigned long IDLE_SLEEP_MS = 60000UL;   // 1 хв без натискань -> deep sleep
@@ -280,6 +292,7 @@ void handleServerResponse(String response) {
   }
 
   if (parse_led_script(body) > 0) {
+    compute_bounds();          // паузи-межі між блоками, як у тренуванні
     server_pending_anim = true;
     Serial.printf("[LED] script parsed, %d steps, will run after upload cycle\n", animLen);
   } else if (body.startsWith("!FAIL")) {
@@ -350,6 +363,8 @@ static bool parse_step(String tok, LedStep* out) {
   return true;
 }
 
+static void compute_bounds();   // визначено нижче, потрібне вже в розборі
+
 // Парсер усього рядка -> anim[]. Повертає кількість кроків (0 = не той формат).
 int parse_led_script(const String& text) {
   animLen = 0;
@@ -383,13 +398,8 @@ int parse_led_script(const String& text) {
       // і так його розуміє верстка: пауза = «нічого не світиться».
       if (st.mode == AM_ON && st.r == 45 && st.g == 100 && st.b == 20) {
         st.r = st.g = st.b = 0;
-        // Межа СТОП = 3000 мс. Сервер дає 160 (шапка) і 600 (між цифрами
-        // одного числа) — це просто темрява. 1600 (між парами), ланцюжки
-        // 1200+600=1800 і 2000+ = «відповідь скінчилась» -> тут і чекаємо
-        // кнопку. Так користувач точно отримує паузу перед кожним новим
-        // числом, а не весь сигнал за один раз.
-        st.gap = (st.ms >= 1600UL) ? st.ms : LED_MS_MIN;
-        st.ms  = PAUSE_STEP_MS;                        // маркер паузи
+        st.gap = st.ms;                 // довжина паузи переїжджає в gap
+        st.ms  = PAUSE_STEP_MS;         // маркер: пауза, а не біле світло
       }
       anim[animLen++] = st;
     } else {
@@ -447,25 +457,25 @@ void led_play(const LedStep& st) {
 }
 
 // ---------------------------------------------------------------------------
-// Відтворення сигналу з ручним керуванням темпом.
-// Довга пауза між числами (W:ON від LED_PAUSE_STOP_MS і довше) — це СТОП:
-// сигнал гасить діод і чекає кнопку.
+// Відтворення сигналу з ручним керуванням темпом — рівно як у тренуванні:
+// перший блок іде сам, на межі числових блоків сигнал зупиняється й чекає.
 //   • 1 натискання  -> продовжити з того самого місця;
 //   • 2 натискання  -> відтворити з початку;
 //   • 10 с без дій  -> сам продовжує (щоб не застрягти назавжди).
 // ---------------------------------------------------------------------------
-// Межа числової відповіді. Сервер розділяє ЧИСЛА паузою 1600 мс
-// (LED_PAIR_GAP_MS), цифри всередині числа — 600 мс, шапку — 160 мс,
-// варіанти множинної відповіді — 1000 мс (звичайне «число» там уже пауза).
-// тому 1600+ у темряві = «число скінчилось» -> чекаємо натискання.
-const uint32_t LED_PAUSE_STOP_MS = 1600;
-const uint32_t LED_RESUME_IDLE_MS = 10000; // автопродовження, якщо не натиснули
-const uint32_t LED_DBL_MS = 400;           // два натискання в цьому вікні = «спочатку»
-const uint32_t LED_DBL_AFTER_MS = 700;     // після 1-го кліку чекаємо 2-й
+// У тренуванні сигнал стоїть, доки не натиснуть. Тут таймаут лише як
+// страховка, щоб ручка не зависла назавжди без людини: 45 с.
+const uint32_t LED_RESUME_IDLE_MS = 45000;
+// Подвійне натискання = «спочатку». У тренуванні це 200 мс; на залізі кнопка
+// тугіша, тому 400. НАДВАЖЛИВО: тут є пауза між кліками, і чекер у loop()
+// не має вважати їх одним «натиснув і відпустив» — інакше на перший же клік
+// плата робила б новий кадр замість передачі кліку в led_wait_press().
+const uint32_t LED_DBL_MS = 400;
 
 // Чекає натискання кнопки-пробудження (вона на GND, активна LOW).
-// Повертає: 1 = одне натискання, 2 = подвійне, 0 = таймаут.
-// Сам по собі не засинає і цикл не блокує назавжди — таймаут 10 с.
+// Повертає: 1 = продовжити, 2 = повторити з початку, 0 = таймаут.
+// Два кліки підряд у межах LED_DBL_MS = повтор спочатку (у тренуванні 200 мс,
+// тут 400 через тугішу кнопку). Один клік = продовжити.
 uint8_t led_wait_press() {
   set_brightness(0, 0, 0);
   Serial.println("[LED] pause -> press 1x = next, 2x = replay");
@@ -504,7 +514,7 @@ uint8_t led_wait_press() {
       continue;
     }
     // Перший клік уже був — чекаємо, чи не буде другого
-    if (haveFirst && !pressed && millis() - firstPressAt > LED_DBL_AFTER_MS) {
+    if (haveFirst && !pressed && millis() - firstPressAt > LED_DBL_MS) {
       Serial.println("[LED] press -> next");
       delay(30);
       return 1;
@@ -515,7 +525,61 @@ uint8_t led_wait_press() {
   return 1;
 }
 
-// Відтворює сигнал з зупинками на довгих паузах. Повертає true, якщо
+// --- Межі блоків: та сама логіка, що analyzeBody() у тренуванні ------------
+// Група цифр = цифри, між якими пауза < 900 мс. Межа блоку = найдовша пауза
+// між сусідніми групами. Для «3152» це 3 | 1 | 5 | 2, для «25.5» роздільники
+// всередині числа < 900, тож блок один, як і в тренуванні.
+static bool is_bound[LED_MAX_STEPS];
+
+static void compute_bounds() {
+  for (int i = 0; i < LED_MAX_STEPS; i++) is_bound[i] = false;
+
+  // "тіло" — від першої цифри до останньої. ЦИФРА = спалах (SP) або суцільне
+  // світло (ON) будь-якого кольору: у скрипті сервера шапка теж спалах, і
+  // тренування саме так і рахує (color != null). Тому ШАПКА входить у першу
+  // групу й зайвого стопу після синьої рамки не з'являється.
+  auto isColored = [](const LedStep& x) { return (x.r || x.g || x.b) != 0; };
+
+  int bs = 0, be = animLen - 1;
+  while (bs < animLen && !isColored(anim[bs])) bs++;
+  while (be > bs && !isColored(anim[be])) be--;
+  if (be <= bs) return;                      // одна група -> стопів немає
+
+  // Межі списуємо з даних сервера: пауза >= 1000 мс між цифрами = нове число
+  // (у сервері LED_GROUP_GAP_MS = 1000, у тренуванні SPLIT_MS = 900).
+  const uint32_t SPLIT_MS = 900;
+  int start[LED_MAX_STEPS], end[LED_MAX_STEPS], ngrp = 0;
+  for (int i = bs; i <= be; i++) {
+    if (!isColored(anim[i])) continue;
+    bool joined = false;
+    if (ngrp > 0) {
+      uint32_t gapMs = 0;
+      for (int j = end[ngrp - 1] + 1; j < i; j++)
+        if (anim[j].mode == AM_ON && anim[j].ms == PAUSE_STEP_MS) gapMs += anim[j].gap;
+      joined = (gapMs < SPLIT_MS);
+    }
+    if (joined) {
+      end[ngrp - 1] = i;
+    } else if (ngrp < LED_MAX_STEPS) {
+      start[ngrp] = i; end[ngrp] = i; ngrp++;
+    } else {
+      ngrp++;
+    }
+  }
+  if (ngrp < 2) return;
+
+  for (int k = 1; k < ngrp && k < LED_MAX_STEPS; k++) {
+    int best = -1; uint32_t bestMs = 0;
+    for (int j = end[k - 1] + 1; j < start[k]; j++) {
+      if (anim[j].mode == AM_ON && anim[j].ms == PAUSE_STEP_MS && anim[j].gap > bestMs) {
+        best = j; bestMs = anim[j].gap;
+      }
+    }
+    if (best >= 0) is_bound[best] = true;
+  }
+}
+
+// Відтворює сигнал з зупинками на межах блоків. Повертає true, якщо
 // користувач попросив «з початку» (тоді в loop() перезапускаємо).
 bool led_play_anim() {
   Serial.printf("[LED] playing %d step(s)\n", animLen);
@@ -523,24 +587,22 @@ bool led_play_anim() {
     const LedStep& st = anim[i];
 
     if (st.mode == AM_ON && st.ms == PAUSE_STEP_MS) {
-      // МЕЖА ЧИСЛА. Сервер дає 160 (шапка), 600 (між цифрами одного числа),
-      // 1000 (між варіантами) і 1600 (перед новим числом). Тому:
-      //   hold < 1600 -> просто темрява (шапка, між цифрами, між варіантами);
-      //   hold >= 1600 -> СТОП і чекаємо кнопку (перед наступним числом).
-      // У множинній відповіді («1 4 5») числа розділені 1000, тож там
-      // стопів немає — це одна серія варіантів, її й показуємо цілком.
-      set_brightness(0, 0, 0);            // пауза = темрява, а не біле світло
+      // Пауза = темрява, як у тренуванні: світло гаситься, темрява триває
+      // рівно стільки, скільки сказав сервер.
+      set_brightness(0, 0, 0);
       uint32_t hold = (st.gap == LED_MS_MIN) ? 0 : st.gap;
-      if (hold >= LED_PAUSE_STOP_MS) {
-        uint8_t act = led_wait_press();   // 1 = далі, 2 = з початку
+      led_delay(hold);
+      // СТОП ставимо ЛИШЕ там, де сервер розділяє числа (bounds[] робить
+      // те саме, що analyzeBody() у тренуванні).
+      if (is_bound[i]) {
+        Serial.println("[LED] block end -> press 1x = next, 2x = replay");
+        uint8_t act = led_wait_press();     // 1 = далі, 2 = з початку
         if (act == 2) {
           set_brightness(0, 0, 0);
           Serial.println("[LED] restart");
           return true;
         }
-        continue;                         // натиснули -> йдемо до наступного числа
       }
-      led_delay(hold);
       continue;
     }
 
@@ -735,6 +797,7 @@ bool wifi_ensure() {
   Serial.printf("\nWiFi connected! IP: %s, gw %s\n",
                 WiFi.localIP().toString().c_str(),
                 WiFi.gatewayIP().toString().c_str());
+  blink_wifi_ok();               // один короткий синій блимок = «є Wi-Fi»
   server_ensure();
   return true;
 }
@@ -931,6 +994,21 @@ void loop() {
   if ((now - btnRawChangeMs) >= DEBOUNCE_MS && raw != btnStable) {
     btnStable = raw;
     if (!btnStable) {
+      // Перший клік може бути половиною подвійного. Тому чекаємо все вікно
+      // LED_DBL_MS: якщо за нього більше натискань не було — це одиночне
+      // натискання «зробити кадр». Якщо було — вважаємо, що людина натиснула
+      // двічі (у тренуванні це «повтор спочатку»), і кадр не робимо.
+      {
+        unsigned long t0 = millis();
+        while (millis() - t0 < LED_DBL_MS) {
+          feed_wdt();
+          if (digitalRead(WAKEUP_PIN) == LOW) {
+            Serial.println("[BTN] second click -> not a capture");
+            break;
+          }
+          delay(5);
+        }
+      }
       // Відпускання = натискання (як у вихідній логіці — кнопка на GND)
       Serial.println("[BTN] pressed -> capture again");
       do_capture_cycle();
