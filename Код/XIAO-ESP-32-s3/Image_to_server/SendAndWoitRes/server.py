@@ -192,6 +192,23 @@ def _gap_ms(ms: int) -> str:
     return "LED:W:ON:%d" % max(ms, 1)
 
 
+# Розділювач «тут закінчується один номер, почався наступний» — для завдань,
+# де відповідь складається з КІЛЬКОХ номерів (множинний вибір, порядок,
+# відповідність, кілька варіантів-кадрів). Прошивка ставить на ньому стоп і
+# чекає натискання.
+#
+# Навіщо окремий маркер, а не звичайна пауза 1000 мс: у числовій відповіді
+# пауза між цифрами теж 1000 мс (LED_GROUP_GAP_MS), тому за самим скриптом
+# «12» і «1 4» виглядають ІДЕНТИЧНО — і плата раніше зупинялась навіть на
+# числі. Маркер знімає цю неоднозначність: зупинка Є тільки там, де сервер
+# справді поставив межу між номерами.
+#
+# MODE = SP з gap = сама тривалість паузи: око бачить одну суцільну темряву,
+# крок лишається тим самим за часом, але тепер прошивка розуміє його як стоп.
+def _stop_ms(ms: int) -> str:
+    return "LED:W:SP:%d:%d:1" % (max(ms, 1), max(ms, 1))
+
+
 def _finish(body: str) -> str:
     """Одягає тіло в рамку (шапка + пауза, тіло, пауза + хвіст) і стежить,
     щоб скрипт не перевищив LED_MAX_STEPS кроків прошивки.
@@ -424,11 +441,14 @@ def _seq_parts(nums, color="G", gap_ms=None):
     відповіді, де номери розділені 1000 мс, див. LED_MULTI_BETWEEN_MS).
     """
     parts = []
-    gap = LED_GROUP_GAP_MS if gap_ms is None else gap_ms
     flat = [int(c) for v in nums for c in str(abs(int(v)))]
     for i, d in enumerate(flat):
         if i:
-            parts.append(_gap_ms(gap))
+            # gap_ms задано -> це межа МІЖ НОМЕРАМИ (множинна відповідь,
+            # порядок, відповідність): маркуємо її як стоп для прошивки.
+            # gap_ms = None -> це звичайні цифри одного числа, лише пауза.
+            parts.append(_stop_ms(gap_ms) if gap_ms is not None
+                         else _gap_ms(LED_GROUP_GAP_MS))
         parts.append(_digit_part(d, color))
     return parts
 
@@ -492,7 +512,7 @@ def _pair_parts(pairs, color="G"):
     parts = []
     for i, (a, b) in enumerate(pairs):
         if i:
-            parts.append(_gap_ms(LED_PAIR_GAP_MS))
+            parts.append(_stop_ms(LED_PAIR_GAP_MS))
         parts.extend(_seq_parts([a, b], color))
     return parts
 
@@ -516,7 +536,7 @@ def _build_parts(kind, data, color):
             parts = []
             for i, t in enumerate(toks):
                 if i:
-                    parts.append(_gap_ms(LED_GROUP_GAP_MS))
+                    parts.append(_stop_ms(LED_GROUP_GAP_MS))
                 parts.extend(_number_parts(t, color))
             return parts
         # «set» = кілька правильних варіантів («1 4 5») — показуємо ПОВІЛЬНІШЕ,
@@ -684,7 +704,7 @@ def _multi_answer_script(nums, color="G", between_ms=None) -> str:
     gap = LED_MULTI_BETWEEN_MS if between_ms is None else between_ms
     for i, n in enumerate(nums):
         if i:
-            parts.append(_gap_ms(gap))
+            parts.append(_stop_ms(gap))
         # цифра N = N спалахів; n=0 — рідкісний випадок, покажемо паузою
         parts.extend(_seq_parts([n], color))
     return ";".join(parts)
@@ -791,7 +811,7 @@ def led_script_for_frames(answers) -> str:
             blocks.append(block)
     if not blocks:
         return ""
-    return _finish((";" + _gap_ms(LED_OPTION_GAP_MS) + ";").join(blocks))
+    return _finish((";" + _stop_ms(LED_OPTION_GAP_MS) + ";").join(blocks))
 
 
 ANSWER_FAIL = "!"       # будь-яка відповідь, що починається з '!', = не розпізнано

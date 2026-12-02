@@ -4,7 +4,7 @@
 #include "driver/ledc.h"
 
 // --- Типи LED-скрипта: ОГОЛОШЕНІ ДО БУДЬ-ЯКИХ ФУНКЦІЙ ---
-enum AnimMode { AM_ON, AM_BLINK, AM_SPARK };
+enum AnimMode { AM_ON, AM_BLINK, AM_SPARK, AM_STOP };
 
 struct LedStep {
   uint8_t  r, g, b;      // яскравість 0-100
@@ -264,7 +264,7 @@ static const int      AE_LEVEL   = -2;     // цільова яскравіст�
 //   AE_MANUAL = true  -> AEC вимкнено, витримка = AE_AEC_VALUE (0..1200, менше = темніше)
 //   AE_MANUAL = false -> звичайна автоекспозиція з налаштуваннями нижче
 static const bool     AE_MANUAL  = true;
-static const int      AE_AEC_VALUE = 160;  // ручна витримка: сильно коротша за авто
+static const int      AE_AEC_VALUE = 1200;  // ручна витримка: сильно коротша за авто
 
 static void apply_ae_mode() {
   sensor_t *s = esp_camera_sensor_get();
@@ -366,7 +366,7 @@ void handleServerResponse(String response) {
   }
 
   if (parse_led_script(body) > 0) {
-    compute_bounds();          // паузи-межі між блоками, як у тренуванні
+    compute_bounds();          // зупинки між номерами (тільки де їх кілька)
     server_pending_anim = true;
     Serial.printf("[LED] script parsed, %d steps, will run after upload cycle\n", animLen);
   } else if (body.startsWith("!FAIL")) {
@@ -473,6 +473,13 @@ int parse_led_script(const String& text) {
         st.gap = st.ms;                 // довжина паузи переїжджає в gap
         st.ms  = PAUSE_STEP_MS;         // маркер: пауза, а не біле світло
       }
+      // Білий SP, де пауза дорівнює світлу — це маркер межі між номерами
+      // (server.py → _stop_ms). Візуально така сама темрява, але зі стопом.
+      if (st.mode == AM_SPARK && st.reps == 1 && st.gap == st.ms
+          && st.r == 45 && st.g == 100 && st.b == 20) {
+        st.mode = AM_STOP;
+        st.r = st.g = st.b = 0;
+      }
       anim[animLen++] = st;
     } else {
       Serial.printf("[LED] skipped token: %s\n", tok.c_str());
@@ -523,6 +530,14 @@ void led_play(const LedStep& st) {
         set_brightness(st.r, st.g, st.b); off_others(st.r, st.g, st.b); led_delay(st.ms);
         set_brightness(0, 0, 0);          led_delay(st.gap);
       }
+      break;
+
+    case AM_STOP:
+      // Маркер межі між номерами: суцільна темрява на <мс>. Світити нічим
+      // не можна — цей крок лише займає час паузи й позначає місце стопу
+      // (див. is_stop_step()/compute_bounds()).
+      set_brightness(0, 0, 0);
+      led_delay(st.ms);
       break;
   }
   set_brightness(0, 0, 0);
@@ -597,57 +612,35 @@ uint8_t led_wait_press() {
   return 1;
 }
 
-// --- Межі блоків: та сама логіка, що analyzeBody() у тренуванні ------------
-// Група цифр = цифри, між якими пауза < 900 мс. Межа блоку = найдовша пауза
-// між сусідніми групами. Для «3152» це 3 | 1 | 5 | 2, для «25.5» роздільники
-// всередині числа < 900, тож блок один, як і в тренуванні.
+// --- Межі блоків (стопи) ----------------------------------------------------
+// is_bound[i] = на кроці i треба зупинити сигнал і чекати натискання.
+// Заповнюється compute_bounds() за маркером межі між номерами.
 static bool is_bound[LED_MAX_STEPS];
+
+// Зупинки сигналу — ЛИШЕ на межах між номерами.
+//
+// Сервер позначає таку межу окремим кроком `LED:W:SP:<ms>:<ms>:1` — білий
+// спалах, що горить безперервно (див. _stop_ms() у server.py). Візуально це
+// звичайна темна пауза, але для прошивки — явна ознака «тут закінчився
+// номер, далі окремий номер».
+//
+// ЧОМУ ТАК. Раніше межа визначалася за довжиною паузи (>= 900 мс), як у
+// тренуванні. Але в сервері пауза між цифрами ЧИСЛА теж 1000 мс
+// (LED_GROUP_GAP_MS), тож «12» і «1 4» давали ІДЕНТИЧНИЙ скрипт, і плата
+// зупинялась навіть на простому числі. Тепер жодного вгадування за
+// розміром паузи: стоп є рівно там, де його поставив сервер.
+//
+// Для завдань з ОДНІЄЮ правильною відповіддю (і числових) сервер такого
+// маркера не ставить взагалі — сигнал показується один раз від початку до
+// кінця, без продовження по кліку.
+static bool is_stop_step(const LedStep& x) {
+  return x.mode == AM_STOP;
+}
 
 static void compute_bounds() {
   for (int i = 0; i < LED_MAX_STEPS; i++) is_bound[i] = false;
-
-  // "тіло" — від першої цифри до останньої. ЦИФРА = спалах (SP) або суцільне
-  // світло (ON) будь-якого кольору: у скрипті сервера шапка теж спалах, і
-  // тренування саме так і рахує (color != null). Тому ШАПКА входить у першу
-  // групу й зайвого стопу після синьої рамки не з'являється.
-  auto isColored = [](const LedStep& x) { return (x.r || x.g || x.b) != 0; };
-
-  int bs = 0, be = animLen - 1;
-  while (bs < animLen && !isColored(anim[bs])) bs++;
-  while (be > bs && !isColored(anim[be])) be--;
-  if (be <= bs) return;                      // одна група -> стопів немає
-
-  // Межі списуємо з даних сервера: пауза >= 1000 мс між цифрами = нове число
-  // (у сервері LED_GROUP_GAP_MS = 1000, у тренуванні SPLIT_MS = 900).
-  const uint32_t SPLIT_MS = 900;
-  int start[LED_MAX_STEPS], end[LED_MAX_STEPS], ngrp = 0;
-  for (int i = bs; i <= be; i++) {
-    if (!isColored(anim[i])) continue;
-    bool joined = false;
-    if (ngrp > 0) {
-      uint32_t gapMs = 0;
-      for (int j = end[ngrp - 1] + 1; j < i; j++)
-        if (anim[j].mode == AM_ON && anim[j].ms == PAUSE_STEP_MS) gapMs += anim[j].gap;
-      joined = (gapMs < SPLIT_MS);
-    }
-    if (joined) {
-      end[ngrp - 1] = i;
-    } else if (ngrp < LED_MAX_STEPS) {
-      start[ngrp] = i; end[ngrp] = i; ngrp++;
-    } else {
-      ngrp++;
-    }
-  }
-  if (ngrp < 2) return;
-
-  for (int k = 1; k < ngrp && k < LED_MAX_STEPS; k++) {
-    int best = -1; uint32_t bestMs = 0;
-    for (int j = end[k - 1] + 1; j < start[k]; j++) {
-      if (anim[j].mode == AM_ON && anim[j].ms == PAUSE_STEP_MS && anim[j].gap > bestMs) {
-        best = j; bestMs = anim[j].gap;
-      }
-    }
-    if (best >= 0) is_bound[best] = true;
+  for (int i = 0; i < animLen; i++) {
+    if (is_stop_step(anim[i])) is_bound[i] = true;
   }
 }
 
@@ -658,14 +651,16 @@ bool led_play_anim() {
   for (int i = 0; i < animLen; i++) {
     const LedStep& st = anim[i];
 
-    if (st.mode == AM_ON && st.ms == PAUSE_STEP_MS) {
+    if ((st.mode == AM_ON && st.ms == PAUSE_STEP_MS) || st.mode == AM_STOP) {
       // Пауза = темрява, як у тренуванні: світло гаситься, темрява триває
       // рівно стільки, скільки сказав сервер.
       set_brightness(0, 0, 0);
-      uint32_t hold = (st.gap == LED_MS_MIN) ? 0 : st.gap;
+      uint32_t hold = (st.mode == AM_STOP) ? st.ms
+                    : ((st.gap == LED_MS_MIN) ? 0 : st.gap);
       led_delay(hold);
-      // СТОП ставимо ЛИШЕ там, де сервер розділяє числа (bounds[] робить
-      // те саме, що analyzeBody() у тренуванні).
+      // СТОП робимо лише на межі між номерами. Для завдань з однією
+      // правильною відповіддю і числових сервер цього маркера не ставить,
+      // тож сигнал іде від початку до кінця без зупинок.
       if (is_bound[i]) {
         Serial.println("[LED] block end -> press 1x = next, 2x = replay");
         uint8_t act = led_wait_press();     // 1 = далі, 2 = з початку
